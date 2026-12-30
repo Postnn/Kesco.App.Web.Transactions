@@ -1,0 +1,36 @@
+@page "/Extraction"
+@page "/extraction.aspx"
+@inject TransactionUserContext Session
+@inject AuthenticationStateProvider Auth
+
+<ClaySearchPage Title="Выписка">
+    <ChildContent>
+        @if (_error is not null)
+        {
+            <ClayAlert Severity="Severity.Warning" Message="@_error" />
+        }
+        else if (_loaded)
+        {
+            <MudText>Параметры выписки</MudText>
+        }
+    </ChildContent>
+</ClaySearchPage>
+
+@code {
+    private bool _loaded;
+    private string? _error;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            await Session.RequireAsync(Auth);
+            _loaded = true;
+        }
+        catch (UnauthorizedAccessException ex) { _error = ex.Message; }
+        catch (SqlException) { }
+        await InvokeAsync(StateHasChanged);
+    }
+}

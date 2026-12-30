@@ -1,0 +1,47 @@
+@page "/"
+@page "/Search"
+@page "/search.aspx"
+@inject TransactionUserContext Session
+@inject AuthenticationStateProvider Auth
+@inject NavigationManager Nav
+
+<ClaySearchPage Title="Финансовые операции">
+    <Commands>
+        <ClayToolbarButton Options="_create" OnClick="Create" />
+        <ClayToolbarButton Options="_extraction" OnClick="Extraction" />
+    </Commands>
+    <ChildContent>
+        @if (_error is not null)
+        {
+            <ClayAlert Severity="Severity.Warning" Message="@_error" />
+        }
+        else if (_loaded)
+        {
+            <MudText>Задайте условия и выполните поиск. До команды пользователя операции не запрашиваются.</MudText>
+        }
+    </ChildContent>
+</ClaySearchPage>
+
+@code {
+    private static readonly ClayToolbarButtonOptions _create = new() { Text = "Создать", Icon = Icons.Material.Filled.Add };
+    private static readonly ClayToolbarButtonOptions _extraction = new() { Text = "Выписка", Icon = Icons.Material.Filled.Assessment };
+    private bool _loaded;
+    private string? _error;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            await Session.RequireAsync(Auth);
+            _loaded = true;
+        }
+        catch (UnauthorizedAccessException ex) { _error = ex.Message; }
+        catch (SqlException) { }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void Create() => Nav.NavigateTo("finop.aspx");
+    private void Extraction() => Nav.NavigateTo("extraction.aspx");
+}

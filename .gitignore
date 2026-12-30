@@ -1,0 +1,12 @@
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.vscode/
+*.nupkg
+.DS_Store
+Thumbs.db
+Desktop.ini
+appsettings.Development.json
+*.pfx

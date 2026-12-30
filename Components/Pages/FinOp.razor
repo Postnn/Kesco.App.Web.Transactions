@@ -1,0 +1,52 @@
+@page "/FinOp"
+@page "/finop.aspx"
+@inject TransactionUserContext Session
+@inject AuthenticationStateProvider Auth
+@inject IJSRuntime JS
+
+<PageTitle>Финансовая операция</PageTitle>
+<ClayEntityForm Loading="@(!_loaded)" LoadingText="Загрузка операции…">
+    <Toolbar>
+        <ClayEditorToolbar Modified="Modified" IsNew="true" SaveBlocked="true"
+                           OnReload="Reset" OnRefreshNotifications="Refresh" OnDiscardClose="Close" />
+    </Toolbar>
+    <ChildContent>
+        @if (_error is not null)
+        {
+            <ClayAlert Severity="Severity.Warning" Message="@_error" />
+        }
+        else if (_loaded)
+        {
+            <ClayEditorFocusScope Label="Финансовая операция" Ready="true" AdvanceOnEnter="true">
+                <ClayText Options="_descriptionOptions" Value="@_description" ValueChanged="Change" />
+            </ClayEditorFocusScope>
+        }
+    </ChildContent>
+</ClayEntityForm>
+
+@code {
+    private readonly ClayTextOptions _descriptionOptions = new() { Label = "Назначение", MaxLength = 300 };
+    private bool _loaded;
+    private string _description = "";
+    private string? _error;
+    private bool Modified => _description.Length > 0;
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            await Session.RequireAsync(Auth);
+            _loaded = true;
+        }
+        catch (UnauthorizedAccessException ex) { _error = ex.Message; }
+        catch (SqlException) { }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void Change(string value) => _description = value;
+    private void Reset() { _description = ""; }
+    private void Refresh() { }
+    private async Task Close() => await JS.InvokeVoidAsync("window.close");
+}
