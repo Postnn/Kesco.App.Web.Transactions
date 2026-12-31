@@ -1,0 +1,37 @@
+@using Clayzor.Lib.Entities.Transactions
+
+<MudDialog Class="clay-dialog--narrow" DefaultFocus="DefaultFocus.FirstChild">
+    <TitleContent>Тип финансовой операции</TitleContent>
+    <DialogContent>
+        <MudText>Выберите тип операции для документа-источника. Запись выполняется только после команды в редакторе.</MudText>
+        <ClayRadioGroup TValue="int?" Items="_choices" Value="_id" ValueChanged="@(x => _id = x)" />
+    </DialogContent>
+    <DialogActions>
+        <ClayDialogActions OnConfirm="Accept" ConfirmDisabled="@(!_id.HasValue)" OnCancel="Cancel" />
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = null!;
+
+    /// <summary>Допустимые типы в порядке приоритета документа.</summary>
+    [Parameter, EditorRequired] public IReadOnlyList<TransactionTypeChoice> Choices { get; set; } = [];
+
+    private ClayRadioOption<int?>[] _choices = [];
+    private int? _id;
+
+    /// <inheritdoc />
+    protected override void OnInitialized()
+    {
+        if (Choices.Count == 0) throw new FormatException("Не заданы допустимые типы операции.");
+        _choices = Choices.Select(x => new ClayRadioOption<int?>(x.Id, x.Name)).ToArray();
+        _id = Choices[0].Id;
+    }
+
+    private void Accept()
+    {
+        if (_id is int id && Choices.Any(x => x.Id == id)) Dialog.Close(DialogResult.Ok(id));
+    }
+
+    private void Cancel() => Dialog.Cancel();
+}

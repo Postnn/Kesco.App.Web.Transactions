@@ -1,0 +1,91 @@
+@using Microsoft.AspNetCore.WebUtilities
+@inject IConfiguration Config
+@switch (ColumnId)
+{
+    case 0:
+        <ClayButton Text="@Row.Id.ToString()" Icon="@Icons.Material.Filled.OpenInNew" OnClick="@(() => OnOpen.InvokeAsync(Row.Id))" />
+        break;
+    case 1:
+        @(Row.Date?.ToString("dd.MM.yyyy") ?? "")
+        break;
+    case 2:
+        <span title="@Row.PersonBeforeName">@Row.PersonBeforeName</span>
+        break;
+    case 3:
+        <span title="@Row.PersonAfterName">@Row.PersonAfterName</span>
+        break;
+    case 4:
+        <span title="@Row.ProjectBeforeName">@Row.ProjectBeforeName</span>
+        break;
+    case 5:
+        <span title="@Row.ProjectAfterName">@Row.ProjectAfterName</span>
+        break;
+    case 6:
+        @(Row.Amount?.ToString("N2") ?? "")@Row.Unit
+        break;
+    case 7:
+        <span title="@Documents">
+            @foreach (var document in VisibleDocuments)
+            {
+                if (DocumentUrl(document.Id) is { } url)
+                {
+                    <a href="@url" target="_blank" rel="noopener" title="@($"{document.Role}: {document.Text}")">@document.Text</a>
+                }
+                else
+                {
+                    <span title="@($"{document.Role}: {document.Text}")">@document.Text</span>
+                }
+                @if (document != VisibleDocuments[^1]) { <text> | </text> }
+            }
+        </span>
+        break;
+    case 8:
+        @(Row.AmountRub?.ToString("N2") ?? "")
+        break;
+    case 9:
+        <span title="@Row.Description">@Row.Description</span>
+        break;
+    case 10:
+        <span title="@Projects">@Projects</span>
+        break;
+    case 11:
+        <span title="@Row.ProofDocumentNumber">@Row.ProofDocumentNumber</span>
+        break;
+    case 12:
+        <span title="@Row.StoreBeforeName">@Row.StoreBeforeName</span>
+        break;
+    case 13:
+        <span title="@Row.StoreAfterName">@Row.StoreAfterName</span>
+        break;
+}
+
+@code {
+    /// <summary>Строка операции.</summary>
+    [Parameter, EditorRequired] public TransactionSearchRow Row { get; set; } = null!;
+    /// <summary>Код колонки из профиля.</summary>
+    [Parameter] public int ColumnId { get; set; }
+    /// <summary>Открытие операции по фактическому ключу.</summary>
+    [Parameter] public EventCallback<int> OnOpen { get; set; }
+    private string Documents => string.Join(" | ", new[] { Row.BasisDocumentText, Row.ProofDocumentText,
+        Row.ContractDocumentText, Row.AnnexDocumentText }.Where(x => !string.IsNullOrWhiteSpace(x)));
+    private string Projects => $"Кп.{Row.ProjectBeforeName} / Дп.{Row.ProjectAfterName}";
+
+    private (string Role, int Id, string Text)[] DocumentItems =>
+    [
+        ("Основание", Row.BasisDocumentId ?? 0, Row.BasisDocumentText ?? ""),
+        ("Подтверждение", Row.ProofDocumentId ?? 0, Row.ProofDocumentText ?? ""),
+        ("Договор", Row.ContractDocumentId ?? 0, Row.ContractDocumentText ?? ""),
+        ("Приложение", Row.AnnexDocumentId ?? 0, Row.AnnexDocumentText ?? "")
+    ];
+
+    private (string Role, int Id, string Text)[] VisibleDocuments => DocumentItems
+        .Where(document => document.Id > 0 && !string.IsNullOrWhiteSpace(document.Text)).ToArray();
+
+    private string? DocumentUrl(int id)
+    {
+        if (!Uri.TryCreate(Config["URI_doc_form"], UriKind.Absolute, out var address) ||
+            address.Scheme is not ("http" or "https") || address.UserInfo.Length > 0 || address.Fragment.Length > 0)
+            return null;
+        return QueryHelpers.AddQueryString(address.AbsoluteUri, "id", id.ToString());
+    }
+}

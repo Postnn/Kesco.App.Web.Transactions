@@ -2,23 +2,104 @@
 @page "/extraction.aspx"
 @inject TransactionUserContext Session
 @inject AuthenticationStateProvider Auth
+@inject NavigationManager Nav
+@inject IConfiguration Config
+@inject ClayFormWindowService Windows
+@inject IDialogService Dialogs
+@implements IAsyncDisposable
 
+<NavigationLock ConfirmExternalNavigation="@HasSelectedItems" OnBeforeInternalNavigation="BeforeNavigationAsync" />
 <ClaySearchPage Title="Выписка">
+    <Commands>
+        @if (ShowNavigation)
+        {
+            <ClayToolbarButton Options="_search" OnClick="Search" />
+            <ClayToolbarButton Options="_create" OnClick="Create" />
+        }
+        <ClayToolbarButton Options="_detail2" OnClick="@(() => OpenReport(2))" Disabled="@(!CanRun)" />
+        <ClayToolbarButton Options="_detail1" OnClick="@(() => OpenReport(1))" Disabled="@(!CanRun)" />
+        <ClayToolbarButton Options="_detail0" OnClick="@(() => OpenReport(0))" Disabled="@(!CanRun)" />
+        <ClayToolbarButton Options="_order" OnClick="OpenOrder" Disabled="@(!CanRun)" />
+    </Commands>
     <ChildContent>
         @if (_error is not null)
         {
             <ClayAlert Severity="Severity.Warning" Message="@_error" />
         }
-        else if (_loaded)
+        @if (_loaded && _types.Length > 0)
         {
-            <MudText>Параметры выписки</MudText>
+            <ClayEditorFocusScope Label="Параметры выписки" Ready="_loaded" PreserveLayout="true">
+                <div class="d-flex flex-column gap-2">
+                    <ClayDropDownList TItem="ExtractionTypeInfo" TValue="int?" Items="_types" Options="_typeOptions"
+                                      Value="_type" ValueChanged="@(x => _type = x)" ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                    <ClayDatePicker Value="_date" ValueChanged="@(x => _date = x)" Options="_dateOptions" />
+                    <div class="d-flex flex-wrap align-end gap-2">
+                        <ClaySelect TItem="ExtractionCompanyInfo" TValue="int?" Items="_companies" Options="_companyOptions"
+                                    Value="_company" ValueChanged="@(x => _company = x)" ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                        <ClayToolbarButton Options="_addCompany" OnClick="AddCompany" Disabled="@(_company is null)" />
+                    </div>
+                    <div class="d-flex flex-wrap gap-1" aria-label="Выбранные компании">
+                        @foreach (var id in _companiesSelected)
+                        {
+                            <ClayToolbarButton @key="id" Options="_remove" OnClick="@(() => RemoveCompany(id))" />
+                            <span @key="id" title="@CompanyName(id)">@CompanyName(id)</span>
+                        }
+                    </div>
+                    <div class="d-flex flex-wrap align-end gap-2">
+                        <ClaySelect TItem="BusinessProject" TValue="int?" DataSource="_projects" Options="_projectOptions"
+                                    Value="_project" ValueChanged="@(x => _project = x)" SelectedItemChanged="ProjectChanged"
+                                    ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                        <ClayToolbarButton Options="_addProject" OnClick="AddProject" Disabled="@(_project is null)" />
+                    </div>
+                    <div class="d-flex flex-wrap gap-1" aria-label="Выбранные проекты">
+                        @foreach (var id in _projectsSelected)
+                        {
+                            <ClayToolbarButton @key="id" Options="_remove" OnClick="@(() => RemoveProject(id))" />
+                            <span @key="id" title="@ProjectName(id)">@ProjectName(id)</span>
+                        }
+                    </div>
+                </div>
+            </ClayEditorFocusScope>
         }
     </ChildContent>
 </ClaySearchPage>
 
 @code {
-    private bool _loaded;
+    private static readonly ClayToolbarButtonOptions _search = new() { Text = "Поиск", Icon = Icons.Material.Filled.Search };
+    private static readonly ClayToolbarButtonOptions _create = new() { Text = "Создать", Icon = Icons.Material.Filled.Add };
+    private static readonly ClayToolbarButtonOptions _detail2 = new() { Text = "Выписка", Icon = Icons.Material.Filled.Assessment };
+    private static readonly ClayToolbarButtonOptions _detail1 = new() { Text = "Сгруппированная по компаниям", Icon = Icons.Material.Filled.Assessment };
+    private static readonly ClayToolbarButtonOptions _detail0 = new() { Text = "Без детализации по расходам", Icon = Icons.Material.Filled.Assessment };
+    private static readonly ClayToolbarButtonOptions _order = new() { Text = "Порядок в выписке", Icon = Icons.Material.Filled.Sort };
+    private static readonly ClayToolbarButtonOptions _addCompany = new() { Text = "Добавить компанию", Icon = Icons.Material.Filled.Add };
+    private static readonly ClayToolbarButtonOptions _addProject = new() { Text = "Добавить проект", Icon = Icons.Material.Filled.Add };
+    private static readonly ClayToolbarButtonOptions _remove = new() { Text = "Удалить", Icon = Icons.Material.Filled.Close };
+    private static readonly ClayDropDownListOptions _typeOptions = new() { Label = "Тип выписки", Required = true };
+    private static readonly ClayDatePickerOptions _dateOptions = new() { Label = "Дата" };
+    private static readonly ClaySelectOptions _companyOptions = new() { Label = "Компания", Clearable = true };
+    private static readonly ClaySelectOptions _projectOptions = new() { Label = "Бизнес-проект", Clearable = true };
+    private ExtractionTypeInfo[] _types = [];
+    private ExtractionCompanyInfo[] _companies = [];
+    private ProjectSelectDataSource _projects = null!;
+    private Employee? CurrentUser;
+    private readonly List<int> _companiesSelected = [];
+    private readonly List<int> _projectsSelected = [];
+    private readonly Dictionary<int, string> _projectNames = new();
+    private int? _type, _company, _project;
+    private DateTime? _date = DateTime.Today;
+    private bool _loaded, _busy, _hideMenu, _navigationPending;
     private string? _error;
+    private bool HasSelectedItems => _companiesSelected.Count > 0 || _projectsSelected.Count > 0;
+    private readonly CancellationTokenSource _life = new();
+    private bool CanRun => _loaded && !_busy && _type.HasValue && _types.Any(x => x.Id == _type.Value);
+    private bool ShowNavigation => !_hideMenu && TransactionAccess.HasFinancialRole(CurrentUser);
+
+    [Inject(Key = "DS_person")] private DbManager Persons { get; set; } = null!;
+    [Inject(Key = "DS_user")] private DbManager Users { get; set; } = null!;
+
+    /// <inheritdoc />
+    protected override void OnInitialized() =>
+        _hideMenu = TransactionSearchEntry.Parse(new Uri(Nav.Uri), null).HideMenu;
 
     /// <inheritdoc />
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -26,11 +107,130 @@
         if (!firstRender) return;
         try
         {
-            await Session.RequireAsync(Auth);
+            CurrentUser = await Session.RequireAsync(Auth, _life.Token);
+            var principal = (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name;
+            _types = await ExtractionDirectory.ReadTypesAsync(Persons, Users, principal, _life.Token);
+            if (_types.Length == 0) throw new UnauthorizedAccessException("У вас нет прав для формирования выписки.");
+            _type = _types[0].Id;
+            _companies = await ExtractionDirectory.ReadCompaniesAsync(Persons, _life.Token);
+            _life.Token.ThrowIfCancellationRequested();
+            _projects = new(Persons, Users, CurrentUser.Id);
             _loaded = true;
         }
-        catch (UnauthorizedAccessException ex) { _error = ex.Message; }
-        catch (SqlException) { }
-        await InvokeAsync(StateHasChanged);
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException) { _error = ex.Message; }
+        catch (SqlException) { _error = "Не удалось загрузить параметры выписки. Подробности доступны в сообщении об ошибке БД."; }
+        finally { if (!_life.IsCancellationRequested) _loaded = true; }
+        if (!_life.IsCancellationRequested) await InvokeAsync(StateHasChanged);
     }
+
+    private void AddCompany()
+    {
+        if (_company is int id && !_companiesSelected.Contains(id)) _companiesSelected.Add(id);
+        _company = null;
+    }
+
+    private void RemoveCompany(int id) => _companiesSelected.Remove(id);
+
+    private void ProjectChanged(BusinessProject? item)
+    {
+        if (item is not null) _projectNames[item.Id] = item.Name;
+    }
+
+    private void AddProject()
+    {
+        if (_project is int id && !_projectsSelected.Contains(id)) _projectsSelected.Add(id);
+        _project = null;
+    }
+
+    private void RemoveProject(int id) => _projectsSelected.Remove(id);
+    private string CompanyName(int id) => _companies.SingleOrDefault(x => x.Id == id)?.Name ?? $"#{id}";
+    private string ProjectName(int id) => _projectNames.GetValueOrDefault(id) ?? $"#{id}";
+
+    private async Task OpenReport(int detail)
+    {
+        if (!CanRun || _type is not int type) return;
+        await RunExternal(async () =>
+        {
+            var principal = (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name;
+            var allowed = await ExtractionDirectory.ReadTypesAsync(Persons, Users, principal, _life.Token);
+            _life.Token.ThrowIfCancellationRequested();
+            if (!allowed.Any(x => x.Id == type))
+                throw new UnauthorizedAccessException("Тип выписки недоступен текущему сотруднику.");
+            var request = new ExtractionRequest
+            {
+                TypeReport = type, Date = _date, Detail = detail,
+                Projects = _projectsSelected.ToArray(), Companies = _companiesSelected.ToArray()
+            };
+            var url = request.BuildReportUrl(Config["rpt_PaysExtraction"] ?? "", DateTime.Now);
+            if (!await Windows.OpenAsync(url, "transactions-extraction-report", _life.Token))
+                throw new InvalidOperationException("Окно отчёта не открыто.");
+        });
+    }
+
+    private async Task OpenOrder()
+    {
+        if (!CanRun || _type is not int type) return;
+        await RunExternal(async () =>
+        {
+            var principal = (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name;
+            var allowed = await ExtractionDirectory.ReadTypesAsync(Persons, Users, principal, _life.Token);
+            _life.Token.ThrowIfCancellationRequested();
+            if (!allowed.Any(x => x.Id == type))
+                throw new UnauthorizedAccessException("Тип выписки недоступен текущему сотруднику.");
+            var url = ExtractionRequest.BuildOrderUrl(Config["URI_store_rptplan"] ?? "", type);
+            if (!await Windows.OpenAsync(url, "transactions-extraction-order", _life.Token))
+                throw new InvalidOperationException("Окно порядка выписки не открыто.");
+        });
+    }
+
+    private async Task RunExternal(Func<Task> action)
+    {
+        _busy = true;
+        _error = null;
+        try { await action(); }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException or InvalidOperationException)
+        { _error = ex.Message; }
+        catch (SqlException) { _error = "Не удалось повторно проверить права выписки. Внешнее действие не выполнено."; }
+        finally
+        {
+            _busy = false;
+            if (!_life.IsCancellationRequested) await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        await _life.CancelAsync();
+        _life.Dispose();
+    }
+
+    private async Task BeforeNavigationAsync(LocationChangingContext context)
+    {
+        if (!HasSelectedItems || _life.IsCancellationRequested) return;
+        if (_busy || _navigationPending)
+        {
+            context.PreventNavigation();
+            return;
+        }
+        _navigationPending = true;
+        try
+        {
+            var dialog = await Dialogs.ShowExAsync<ConfirmDialog>("Переход из выписки", new DialogParameters
+            {
+                [nameof(ConfirmDialog.Title)] = "Несохранённые параметры",
+                [nameof(ConfirmDialog.Message)] = "Выбранные компании и проекты будут потеряны. Перейти без сохранения?",
+                [nameof(ConfirmDialog.ConfirmText)] = "Перейти",
+                [nameof(ConfirmDialog.CancelText)] = "Остаться"
+            }, new DialogOptionsEx { DragMode = MudDialogDragMode.Simple, BackdropClick = false });
+            if (await dialog.Result is not { Canceled: false, Data: true } || _life.IsCancellationRequested)
+                context.PreventNavigation();
+        }
+        finally { _navigationPending = false; }
+    }
+
+    private void Search() => Nav.NavigateTo("search.aspx");
+    private void Create() => Nav.NavigateTo("finop.aspx");
 }

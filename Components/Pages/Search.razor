@@ -1,47 +1,107 @@
 @page "/"
 @page "/Search"
 @page "/search.aspx"
+@implements IClayGridDataLoader
+@implements IAsyncDisposable
 @inject TransactionUserContext Session
 @inject AuthenticationStateProvider Auth
 @inject NavigationManager Nav
+@inject DbManager Documents
+@inject ClayFormWindowService Windows
+@inject IJSRuntime JS
+@inject IDialogService Dialogs
+@inject ISnackbar Snackbar
 
 <ClaySearchPage Title="Финансовые операции">
     <Commands>
-        <ClayToolbarButton Options="_create" OnClick="Create" />
-        <ClayToolbarButton Options="_extraction" OnClick="Extraction" />
+        <ClayToolbarButton Options="_find" OnClick="Find" Disabled="@(!_loaded || _loading)" />
+        @if (_access?.CanUseProjects == true)
+        {
+            <ClayMenu ButtonOptions="_conditions">
+                <MudMenuItem OnClick="@(() => EditCondition(null))">Новое условие операции</MudMenuItem>
+                @foreach (var slot in ActiveParameterSlots())
+                {
+                    <MudMenuItem @key="slot" OnClick="@(() => EditCondition(slot))">Изменить: @_parameterEdits[slot].Caption</MudMenuItem>
+                }
+            </ClayMenu>
+        }
+        <ClayToolbarButton Options="_swap" OnClick="SwapSidesAsync" />
+        <ClayToolbarButton Options="_columns" OnClick="EditColumns" />
+        @if (ShowNavigation)
+        {
+            <ClayToolbarButton Options="_create" OnClick="Create" />
+            <ClayToolbarButton Options="_extraction" OnClick="Extraction" />
+        }
     </Commands>
     <ChildContent>
-        @if (_error is not null)
+        <ClayEditorFocusScope Label="Поиск финансовых операций" Ready="_loaded" PreserveLayout="true">
+        <div class="d-flex flex-wrap gap-2">
+            <ClayPeriodPicker Value="_operationPeriod" ValueChanged="ChangeOperationPeriod" />
+            <ClayPeriodPicker Value="_changePeriod" ValueChanged="ChangeModifiedPeriod" />
+        </div>
+        @if (_entry.TypeFixed && _entry.TransactionType is int fixedType)
         {
-            <ClayAlert Severity="Severity.Warning" Message="@_error" />
+            <MudText Class="clay-search-fixed" title="Фиксированный параметр URL нельзя изменить или сбросить">Тип: = «@fixedType»; фиксированный параметр URL.</MudText>
         }
-        else if (_loaded)
+        @if (_issue is not null)
         {
-            <MudText>Задайте условия и выполните поиск. До команды пользователя операции не запрашиваются.</MudText>
+            <ClayAlert Severity="Severity.Warning" Message="@_issue" />
         }
+        @if (!_hasSearched)
+        {
+            <MudText>Задайте условия и нажмите «Найти». До команды пользователя операции не запрашиваются.</MudText>
+        }
+        else
+        {
+            <MudText Class="clay-search-summary" title="@TotalsText">Найдено: @_operationCount. @(_groupCount > 0 ? $"Групп: @_groupCount." : "") @TotalsText @(_stale ? "Показан прежний результат. Нажмите «Найти»." : "")</MudText>
+        }
+        <ClayGrid @key="_gridKey" TEntity="IClayGridRow" @ref="_grid" Options="_gridOptions" InitialQuery="_initialQuery"
+                  DataLoader="this" Items="_gridRows" Loading="_loading" TotalCount="_total" PageNumber="_page"
+                  OnGroupToggle="ToggleGroupAsync"
+                  ConditionType="Transactions" Conditions="TransactionGridQuery.Conditions">
+            <ColumnDefs>
+                <ClayColumnDef ColumnId="0" SqlName="Id" DisplayName="Код" Filterable="true" SortName="Id" />
+                <ClayColumnDef ColumnId="1" SqlName="Date" DisplayName="Дата" Filterable="true" Groupable="true" SortName="Date" />
+                <ClayColumnDef ColumnId="2" SqlName="PersonBeforeId" DisplayName="Плательщик" Filterable="true" Groupable="true" SortName="PersonBeforeName" />
+                <ClayColumnDef ColumnId="3" SqlName="PersonAfterId" DisplayName="Получатель" Filterable="true" Groupable="true" SortName="PersonAfterName" />
+                @if (_access?.CanUseProjects == true)
+                {
+                    <ClayColumnDef ColumnId="4" SqlName="ProjectBeforeId" DisplayName="КредитПроект" Filterable="true" Groupable="true" SortName="ProjectBeforeName" />
+                    <ClayColumnDef ColumnId="5" SqlName="ProjectAfterId" DisplayName="ДебетПроект" Filterable="true" Groupable="true" SortName="ProjectAfterName" />
+                }
+                <ClayColumnDef ColumnId="6" SqlName="Amount" DisplayName="Сумма" Filterable="true" AllowValueFilter="true" SortName="Amount" />
+                <ClayColumnDef ColumnId="7" SqlName="BasisDocumentId" DisplayName="Документ" Filterable="true" SortName="BasisDocumentId" />
+                <ClayColumnDef ColumnId="8" SqlName="AmountRub" DisplayName="СуммаРуб" Filterable="true" AllowValueFilter="true" SortName="AmountRub" />
+                <ClayColumnDef ColumnId="9" SqlName="Description" DisplayName="Назначение" Filterable="true" SortName="Description" />
+                <ClayColumnDef ColumnId="10" SqlName="Projects" DisplayName="Проекты" Filterable="false" />
+                <ClayColumnDef ColumnId="11" SqlName="ProofDocumentNumber" DisplayName="Номер документа подтверждения" SortName="ProofDocumentNumber" />
+                <ClayColumnDef ColumnId="12" SqlName="StoreBeforeId" DisplayName="СкладДО" Filterable="true" Groupable="true" SortName="StoreBeforeName" />
+                <ClayColumnDef ColumnId="13" SqlName="StoreAfterId" DisplayName="СкладПосле" Filterable="true" Groupable="true" SortName="StoreAfterName" />
+                <ClayColumnDef ColumnId="14" SqlName="ChangedAt" DisplayName="Изменено" Filterable="true" SortName="ChangedAt" />
+                <ClayColumnDef ColumnId="15" SqlName="ChangedBy" DisplayName="Изменил" Filterable="true" SortName="ChangedBy" />
+                <ClayColumnDef ColumnId="16" SqlName="TypeId" DisplayName="Тип" Filterable="true" SortName="TypeId" />
+                <ClayColumnDef ColumnId="17" SqlName="GroupId" DisplayName="Группа типа" Filterable="true" SortName="GroupId" />
+                <ClayColumnDef ColumnId="18" SqlName="CurrencyId" DisplayName="Валюта" Filterable="true" AllowValueFilter="true" SortName="CurrencyId" />
+                <ClayColumnDef ColumnId="19" SqlName="ProofDocumentId" DisplayName="Подтверждение" Filterable="true" />
+                <ClayColumnDef ColumnId="20" SqlName="ContractDocumentId" DisplayName="Договор" Filterable="true" />
+                <ClayColumnDef ColumnId="21" SqlName="AnnexDocumentId" DisplayName="Приложение" Filterable="true" />
+                <ClayColumnDef ColumnId="22" SqlName="ProofTypeId" DisplayName="Тип подтверждения" Filterable="true" AllowValueFilter="true" />
+                <ClayColumnDef ColumnId="23" SqlName="ManagerBeforeId" DisplayName="Распорядитель счёта ДО" Filterable="true" />
+                <ClayColumnDef ColumnId="24" SqlName="ManagerAfterId" DisplayName="Распорядитель счёта ПОСЛЕ" Filterable="true" />
+                <ClayColumnDef ColumnId="25" SqlName="BankBefore" DisplayName="Плательщик является банком" Filterable="true" />
+                <ClayColumnDef ColumnId="26" SqlName="BankAfter" DisplayName="Получатель является банком" Filterable="true" />
+                <ClayColumnDef ColumnId="27" SqlName="ResidentBefore" DisplayName="Валютный контроль ДО" Filterable="true" />
+                <ClayColumnDef ColumnId="28" SqlName="ResidentAfter" DisplayName="Валютный контроль ПОСЛЕ" Filterable="true" />
+            </ColumnDefs>
+            <Columns>
+                @foreach (var id in _visibleColumns)
+                {
+                    <ClayColumn @key="id" TEntity="IClayGridRow" ColumnId="id">
+                        <CellTemplate>@if (context.Item is DetailRow<TransactionSearchRow> detail) { <TransactionCell Row="detail.Item" ColumnId="id" OnOpen="Open" /> }</CellTemplate>
+                    </ClayColumn>
+                }
+            </Columns>
+        </ClayGrid>
+        </ClayEditorFocusScope>
     </ChildContent>
 </ClaySearchPage>
-
-@code {
-    private static readonly ClayToolbarButtonOptions _create = new() { Text = "Создать", Icon = Icons.Material.Filled.Add };
-    private static readonly ClayToolbarButtonOptions _extraction = new() { Text = "Выписка", Icon = Icons.Material.Filled.Assessment };
-    private bool _loaded;
-    private string? _error;
-
-    /// <inheritdoc />
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (!firstRender) return;
-        try
-        {
-            await Session.RequireAsync(Auth);
-            _loaded = true;
-        }
-        catch (UnauthorizedAccessException ex) { _error = ex.Message; }
-        catch (SqlException) { }
-        await InvokeAsync(StateHasChanged);
-    }
-
-    private void Create() => Nav.NavigateTo("finop.aspx");
-    private void Extraction() => Nav.NavigateTo("extraction.aspx");
-}

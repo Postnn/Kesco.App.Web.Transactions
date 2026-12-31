@@ -1,5 +1,7 @@
 using Clayzor.Lib.DALC;
+using Clayzor.Lib.Entities.BProjects;
 using Clayzor.Lib.Entities.MedicalTests;
+using Clayzor.Lib.Entities.Transactions;
 using Clayzor.Lib.Web.Controls;
 using Clayzor.Lib.Web.Controls.Components.Presence;
 using Clayzor.Lib.Web.Controls.Services;
@@ -37,6 +39,9 @@ builder.Services.AddKeyedScoped<DbManager>("DS_doc", (scope, _) => scope.GetRequ
 builder.Services.AddKeyedScoped<DbManager>("DS_person", (scope, _) => NamedDatabase(scope, "DS_person"));
 builder.Services.AddKeyedScoped<DbManager>("DS_resource", (scope, _) => NamedDatabase(scope, "DS_resource"));
 builder.Services.AddScoped<TransactionUserContext>();
+builder.Services.AddScoped<TransactionDirectory>();
+builder.Services.AddScoped(sp => new ProjectDirectory(
+    sp.GetRequiredKeyedService<DbManager>("DS_person"), sp.GetRequiredKeyedService<DbManager>("DS_user")));
 builder.Services.AddClayEntityPresence();
 builder.Services.AddScoped<ClayDbReconnectService>();
 builder.Services.AddScoped<ClayFormWindowService>();

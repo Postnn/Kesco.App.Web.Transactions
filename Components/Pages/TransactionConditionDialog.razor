@@ -1,0 +1,125 @@
+<MudDialog>
+    <DialogContent>
+        <ClayErrorBar InDialog="true" />
+        <ClayEditorFocusScope Label="Условия операций" Ready="true" PreserveLayout="true">
+            <ClayDropDownList TItem="ConditionModeOption" TValue="int" Items="_modes" Options="_modeOptions"
+                              Value="_mode" ValueChanged="ChangeMode" ValueSelector="@(x => x.Id)" TextSelector="@(x => x.Name)" />
+            @if (_mode is 1 or 2)
+            {
+                <ClaySelect TItem="BusinessProject" TValue="int?" DataSource="_projects" Options="_projectOptions"
+                            Value="_projectId" ValueChanged="@(x => _projectId = x)" SelectedItemChanged="ProjectLabelChanged"
+                            ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                <ClayCheckbox State="_children" Label="С подпроектами" StateChanged="@(x => _children = x == true)" />
+                <ClayCheckbox State="_negate" Label="Не входит в поддерево" StateChanged="@(x => _negate = x == true)" />
+            }
+            else if (_mode == 4)
+            {
+                <ClaySelect TItem="BusinessProject" TValue="int?" DataSource="_projects" Options="_projectAOptions"
+                            Value="_projectId" ValueChanged="@(x => _projectId = x)" SelectedItemChanged="ProjectLabelChanged"
+                            ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                <ClayCheckbox State="_children" Label="Проект A с подпроектами" StateChanged="@(x => _children = x == true)" />
+                <ClayCheckbox State="_negate" Label="Отрицание проекта A" StateChanged="@(x => _negate = x == true)" />
+                <ClaySelect TItem="BusinessProject" TValue="int?" DataSource="_projects" Options="_projectBOptions"
+                            Value="_otherProjectId" ValueChanged="@(x => _otherProjectId = x)" SelectedItemChanged="OtherProjectLabelChanged"
+                            ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+                <ClayCheckbox State="_otherChildren" Label="Проект B с подпроектами" StateChanged="@(x => _otherChildren = x == true)" />
+                <ClayCheckbox State="_otherNegate" Label="Отрицание проекта B" StateChanged="@(x => _otherNegate = x == true)" />
+                <MudText>ДО получает инверсию A, ПОСЛЕ — инверсию B. Признак C сохраняется.</MudText>
+            }
+            else
+            {
+                <MudText>Сравниваются проекты ДО и ПОСЛЕ; NULL исключается.</MudText>
+            }
+            @if (_issue is not null)
+            {
+                <ClayAlert Severity="Severity.Warning" Message="@_issue" />
+            }
+        </ClayEditorFocusScope>
+    </DialogContent>
+    <DialogActions>
+        <ClayDialogActions OnConfirm="Apply" OnCancel="Cancel" />
+    </DialogActions>
+</MudDialog>
+
+@code {
+    private sealed record ConditionModeOption(int Id, string Name);
+    private static readonly ConditionModeOption[] _modes =
+    [
+        new(1, "Проект ДО с подпроектами"), new(2, "Проект ПОСЛЕ с подпроектами"),
+        new(3, "Разные проекты ДО и ПОСЛЕ"), new(4, "CPMode с двумя проектами")
+    ];
+    private static readonly ClayDropDownListOptions _modeOptions = new() { Label = "Условие" };
+    private static readonly ClaySelectOptions _projectOptions = new() { Label = "Проект", Required = true };
+    private static readonly ClaySelectOptions _projectAOptions = new() { Label = "Проект A", Required = true };
+    private static readonly ClaySelectOptions _projectBOptions = new() { Label = "Проект B", Required = true };
+    private ProjectSelectDataSource _projects = null!;
+    private int _mode = 1;
+    private int? _projectId, _otherProjectId;
+    private bool _children = true, _negate, _otherChildren, _otherNegate;
+    private string _projectLabel = "", _otherProjectLabel = "";
+    private string? _issue;
+
+    /// <summary>Редактируемый существующий набор параметров.</summary>
+    [Parameter] public TransactionConditionEdit? Existing { get; set; }
+    /// <summary>Серверный код текущего сотрудника.</summary>
+    [Parameter] public int Actor { get; set; }
+    /// <summary>Выбранная сторона при добавлении проекта.</summary>
+    [Parameter] public bool After { get; set; }
+    [CascadingParameter] private IMudDialogInstance Dialog { get; set; } = null!;
+    [Inject(Key = "DS_person")] private DbManager People { get; set; } = null!;
+    [Inject(Key = "DS_user")] private DbManager Users { get; set; } = null!;
+
+    /// <inheritdoc />
+    protected override void OnInitialized()
+    {
+        _projects = new(People, Users, Actor);
+        _mode = Existing?.Kind switch
+        {
+            TransactionSpecialKind.DifferentProjects => 3,
+            TransactionSpecialKind.CrossProjects => 4,
+            _ => Existing?.After == true ? 2 : 1
+        };
+        if (Existing is not null)
+        {
+            _projectId = Existing.Project?.Id ?? 0;
+            _otherProjectId = Existing.OtherProject?.Id ?? 0;
+            _children = Existing.Project?.IncludeChildren ?? true;
+            _negate = Existing.Project?.Negate ?? false;
+            _otherChildren = Existing.OtherProject?.IncludeChildren ?? false;
+            _otherNegate = Existing.OtherProject?.Negate ?? false;
+            _projectLabel = Existing.ProjectLabel;
+            _otherProjectLabel = Existing.OtherProjectLabel;
+        }
+    }
+
+    private void ChangeMode(int value)
+    {
+        _mode = value;
+        _issue = null;
+    }
+
+    private void ProjectLabelChanged(BusinessProject? item) => _projectLabel = item?.Name ?? "";
+    private void OtherProjectLabelChanged(BusinessProject? item) => _otherProjectLabel = item?.Name ?? "";
+
+    private Task Apply()
+    {
+        if (_mode is 1 or 2 or 4 && _projectId is not > 0 || _mode == 4 && _otherProjectId is not > 0)
+        {
+            _issue = "Выберите оба проекта.";
+            return Task.CompletedTask;
+        }
+        var edit = new TransactionConditionEdit
+        {
+            Kind = _mode == 3 ? TransactionSpecialKind.DifferentProjects :
+                _mode == 4 ? TransactionSpecialKind.CrossProjects : TransactionSpecialKind.Project,
+            After = _mode == 2 || _mode != 4 && After,
+            Project = _mode == 3 ? null : new(_projectId!.Value, _children, _negate),
+            OtherProject = _mode == 4 ? new(_otherProjectId!.Value, _otherChildren, _otherNegate) : null,
+            ProjectLabel = _projectLabel, OtherProjectLabel = _otherProjectLabel
+        };
+        Dialog.Close(DialogResult.Ok(edit));
+        return Task.CompletedTask;
+    }
+
+    private void Cancel() => Dialog.Cancel();
+}
