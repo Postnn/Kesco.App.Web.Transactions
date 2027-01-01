@@ -20,6 +20,14 @@ public partial class Search
     };
     private IReadOnlyDictionary<string, string> _savedPreferences = new Dictionary<string, string>();
 
+    private bool AllowedColumn(int id) => _access?.CanUseProjects == true || id is not (4 or 5 or 10);
+
+    private void RestrictProjectColumns()
+    {
+        _columnProfile = _columnProfile.Where(AllowedColumn).ToArray();
+        _visibleColumns = _visibleColumns.Where(AllowedColumn).ToArray();
+    }
+
     private async Task LoadPreferencesAsync(CancellationToken cancellationToken)
     {
         var values = await TransactionPreferenceStore.LoadAsync(Users, _entry.Clid, cancellationToken);
@@ -35,7 +43,7 @@ public partial class Search
             if (ids.Any(x => x is < 1 or > 13) || ids.Distinct().Count() != ids.Length)
                 throw new FormatException("Сохранённый профиль колонок повреждён.");
             if (!ids.Contains(6)) ids = [.. ids, 6];
-            _columnProfile = [0, .. ids];
+            _columnProfile = [0, .. ids, .. Enumerable.Range(1, 13).Where(id => !ids.Contains(id))];
             _visibleColumns = [0, .. ids];
         }
         if (values.TryGetValue("TransactionPageSize", out var sizeText) && sizeText.Length > 0)
@@ -46,6 +54,7 @@ public partial class Search
             _initialQuery.PageSize = size;
             _gridOptions.PageSize = size;
         }
+        RestrictProjectColumns();
         TransactionGridQuery.ToDomain(_initialQuery.CompositeFilter);
         _query.CompositeFilter = (ClayFilterGroupNode?)_initialQuery.CompositeFilter?.Clone();
         _query.SortColumns = [.. _initialQuery.SortColumns];
@@ -57,10 +66,11 @@ public partial class Search
     {
         if (_loading || CurrentUser is null) return;
         CaptureColumnOrder();
+        RestrictProjectColumns();
         var items = _columnProfile.Select(id => new ColumnSettingsItem
         {
-            SqlName = SqlName(id), DisplayName = ColumnTitles[id], IsVisible = _visibleColumns.Contains(id) || id == 6,
-            IsReadonly = id == 6
+            SqlName = SqlName(id), DisplayName = ColumnTitles[id], IsVisible = _visibleColumns.Contains(id) || id is 0 or 6,
+            IsReadonly = id is 0 or 6
         }).ToList();
         var dialog = await Dialogs.ShowExAsync<ClayColumnSettingsDialog>("Настройки колонок", new DialogParameters
         {
@@ -69,10 +79,13 @@ public partial class Search
             [nameof(ClayColumnSettingsDialog.ShowSorting)] = false
         }, new DialogOptionsEx { DragMode = MudDialogDragMode.Simple, CloseOnEscapeKey = true, BackdropClick = false });
         if (await dialog.Result is not { Canceled: false, Data: List<ColumnSettingsItem> accepted }) return;
-        if (!accepted.Any(x => x.SqlName == SqlName(6) && x.IsVisible))
-            throw new FormatException("Колонка «Сумма» обязательна.");
+        if (accepted.Count != _columnProfile.Length || accepted.Select(x => x.SqlName).Distinct().Count() != _columnProfile.Length ||
+            accepted.Any(x => !AllowedColumn(ColumnId(x.SqlName))) || !accepted.Any(x => x.SqlName == SqlName(0) && x.IsVisible) ||
+            !accepted.Any(x => x.SqlName == SqlName(6) && x.IsVisible))
+            throw new FormatException("Колонки «Код» и «Сумма» обязательны; полный каталог должен быть сохранён.");
         _columnProfile = accepted.Select(x => ColumnId(x.SqlName)).ToArray();
-        _visibleColumns = accepted.Where(x => x.IsVisible || x.SqlName == SqlName(6)).Select(x => ColumnId(x.SqlName)).ToArray();
+        _visibleColumns = accepted.Where(x => x.IsVisible || x.SqlName == SqlName(0) || x.SqlName == SqlName(6))
+            .Select(x => ColumnId(x.SqlName)).ToArray();
         _gridOptions.InitialSearchText = _query.SearchText;
         RecreateGrid();
         await SavePreferencesAsync(default);
@@ -98,7 +111,6 @@ public partial class Search
     private async Task SavePreferencesAsync(CancellationToken cancellationToken)
     {
         if (CurrentUser is null) return;
-        CaptureColumnOrder();
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["TransactionColumns"] = string.Join(',', _visibleColumns.Where(x => x > 0)),

@@ -28,6 +28,7 @@ public partial class FinOp
         public Dictionary<string, string> SelectedText { get; set; } = new(StringComparer.Ordinal);
         public FinancialTransaction[] Operations { get; set; } = [];
         public bool OperationsStale { get; set; }
+        public bool DocumentCalculation { get; set; }
         public FinancialTransaction[] CorrectionOriginals { get; set; } = [];
         public Dictionary<int, DateTime> SourceStamps { get; set; } = [];
         public int PrimaryIndex { get; set; }
@@ -42,6 +43,7 @@ public partial class FinOp
             SelectedText = clearSelection ? new(StringComparer.Ordinal) : new(_selectedText, StringComparer.Ordinal),
             Operations = _operations.ToArray(),
             OperationsStale = _operationsStale,
+            DocumentCalculation = _documentCalculation,
             CorrectionOriginals = _correctionOriginals.ToArray(),
             SourceStamps = new(_sourceStamps),
             PrimaryIndex = _primaryIndex
@@ -82,9 +84,24 @@ public partial class FinOp
                     foreach (var pair in snapshot.SelectedText) _selectedText[pair.Key] = pair.Value;
                     _operations = snapshot.Operations;
                     _operationsStale = snapshot.OperationsStale;
+                    _documentCalculation = snapshot.DocumentCalculation;
                     _correctionOriginals = snapshot.CorrectionOriginals;
                     _sourceStamps = snapshot.SourceStamps;
                     _primaryIndex = snapshot.PrimaryIndex;
+                    _duplicateConsent = null;
+                    _duplicateRowTokens.Clear();
+                    var primaryMismatch = _operations.Count > 0 &&
+                        (_primaryIndex < 0 || _primaryIndex >= _operations.Count ||
+                         TransactionWriteCoordinator.BusinessChanged(_model, _operations[_primaryIndex]));
+                    var linksChanged = _model.BasisDocumentId != snapshot.Original.BasisDocumentId ||
+                        _model.ProofDocumentId != snapshot.Original.ProofDocumentId ||
+                        _model.ContractDocumentId != snapshot.Original.ContractDocumentId ||
+                        _model.AnnexDocumentId != snapshot.Original.AnnexDocumentId;
+                    if (primaryMismatch || linksChanged && _operations.Count == 0)
+                    {
+                        _operationsStale = true;
+                        _error = "Черновик содержит неподтверждённый документный расчёт. Запись заблокирована; повторно выберите источник или выполните сброс.";
+                    }
                     ApplyType(_model.TypeId, false);
                     RefreshStoreContexts();
                     RefreshDocumentContexts();
@@ -115,7 +132,7 @@ public partial class FinOp
         var readiness = await registration.GetRestoreReadinessAsync(_life.Token);
         if (!ReferenceEquals(_draft, registration)) return;
         _draftRestorePending = raw.Pending.Count > 0 || readiness.PendingScopes.Contains("main") || readiness.FailedScopes.Contains("main");
-        if (!_draftRestorePending && !_draftConflict) _error = null;
+        if (!_draftRestorePending && !_draftConflict && !_operationsStale) _error = null;
     }
 
     private async Task RetryDraft()
@@ -144,6 +161,7 @@ public partial class FinOp
 
     private void QueueDraftSave()
     {
+        _allowConfirmedNavigation = false;
         var registration = _draft;
         if (registration is null || _done || _draftConflict) return;
         _draftWrite = PersistDraft(_draftWrite, registration);

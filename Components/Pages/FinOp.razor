@@ -13,7 +13,8 @@
 @implements IAsyncDisposable
 
 <PageTitle>@Title</PageTitle>
-<NavigationLock ConfirmExternalNavigation="@(Modified || _rawPending || _draftConflict || _draftRestorePending)" />
+<NavigationLock ConfirmExternalNavigation="@((Modified || _rawPending || _draftConflict || _draftRestorePending || _draftCleanupPending || _pendingResultId.HasValue || _pendingParentRefresh is not null) && !_allowConfirmedNavigation)"
+                OnBeforeInternalNavigation="BeforeNavigationAsync" />
 <ClayEntityForm Loading="@(!_loaded || _busy || _lookupBusy || _recalculating)" LoadingText="Выполнение операции…"
                 Changed="@(_original is { Id: > 0 } row ? new ClayChangeInfo(row.ChangedBy, null, row.ChangedAt) : null)">
     <Toolbar>
@@ -25,7 +26,7 @@
                 <ClayToolbarButton Options="_swap" Disabled="@(!Writable || _busy || _lookupBusy || _recalculating)" OnClick="Swap" />
             </BeforeOk>
             <BeforeRefresh>
-                @if (!_entry.IsNew && _access?.CanDelete == true && _access.CanWriteGroup(_original?.GroupId))
+                @if (!_entry.IsNew && CanDeleteCurrent)
                 {
                     <ClayToolbarButton Options="_delete" Disabled="@(_busy || _lookupBusy || _recalculating || Modified || _unknown || _done)" OnClick="Delete" />
                 }
@@ -48,9 +49,18 @@
                     <ClayToolbarButton Options="_retryCleanup" OnClick="Close" />
                 }
             </BeforeCancel>
+            <AfterCancel>
+                @if (!_entry.HideMenu && _access?.CanUseProjects == true)
+                {
+                    <ClayToolbarButton Options="_menuSearch" OnClick="@(() => Nav.NavigateTo("search.aspx"))" />
+                    <ClayToolbarButton Options="_menuCreate" OnClick="@(() => Nav.NavigateTo("finop.aspx", forceLoad: true))" />
+                    <ClayToolbarButton Options="_menuExtraction" OnClick="@(() => Nav.NavigateTo("extraction.aspx"))" />
+                }
+            </AfterCancel>
         </ClayEditorToolbar>
     </Toolbar>
     <ChildContent>
+        <ClayPresencePanel Target="@GetPresenceTarget()" />
         @if (_error is not null)
         {
             <ClayAlert Severity="Severity.Warning" Message="@_error" />
@@ -92,7 +102,7 @@
                         {
                             <div data-finop-field="AmountRub"><ClayNumber Options="_rubOptions" Value="_model.AmountRub" ValueChanged="ChangeRub" /></div>
                         }
-                        @if (_model.GroupId is not (1 or 3))
+                        @if (_model.GroupId is not (1 or 3) || _model.TypeId is not (1 or 61 or 62 or 63))
                         {
                             <div data-finop-field="Quantity"><ClayNumber Options="_quantityOptions" Value="_model.Quantity" ValueChanged="ChangeQuantity" /></div>
                             <div data-finop-field="Resource">
@@ -103,6 +113,11 @@
                             </div>
                         }
                     </div>
+                    @if (ShowLoanSwitch)
+                    {
+                        <ClayRadioGroup TValue="int?" Value="_model.TypeId" ValueChanged="ChangeLoanType"
+                                        Items="_loanTypes" Options="_loanOptions" />
+                    }
                     <div class="finop-sides">
                         @Side(true)
                         @Side(false)
@@ -121,13 +136,15 @@
     private RenderFragment DocumentField(string key, string label, ClaySelectOptions options,
         TransactionDocumentSelectDataSource? source, int? value) => @<div data-finop-field="@key">
         <ClaySelect TItem="TransactionDocumentLookup" TValue="int?" Value="value" DataSource="source" Options="options"
+            AdvancedSearch="DocumentAdvancedHandler(key)" CreateItem="DocumentCreateHandler(key)" ViewItem="DocumentViewHandler()"
             ValueChanged="@(x => ChangeDocument(key, x))" SelectedItemChanged="@(x => NoteSelection(key, x?.TransactionDisplayName))"
             ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.TransactionDisplayName)" />
     </div>;
 
     private RenderFragment Side(bool before) => @<fieldset class="finop-side">
         <legend>@(before ? MoneySides ? "Плательщик" : "До финансовой операции" : MoneySides ? "Получатель" : "После финансовой операции")</legend>
-        <div data-finop-field="@(before ? "PersonBefore" : "PersonAfter")">
+        <div data-finop-field="@(before ? "PersonBefore" : "PersonAfter")"
+             @oninput="@(args => PersonTextInput(before, args))">
             <ClaySelect TItem="PersonLookup" TValue="int?" Value="@(before ? _model!.PersonBeforeId : _model!.PersonAfterId)"
                 DataSource="@(before ? _personBeforeSource : _personAfterSource)" Options="@(before ? _personBeforeOptions : _personAfterOptions)"
                 AdvancedSearch="@(context => SearchPerson(before, context))"
@@ -137,20 +154,26 @@
         <div data-finop-field="@(before ? "KeeperBefore" : "KeeperAfter")">
             <ClaySelect TItem="PersonLookup" TValue="int?" Value="@(before ? _keeperBefore : _keeperAfter)"
                 DataSource="@(before ? _keeperBeforeSource : _keeperAfterSource)" Options="@(before ? _keeperBeforeOptions : _keeperAfterOptions)"
+                AdvancedSearch="@(context => SearchPerson(before, context, true))"
                 ValueChanged="@(x => ChangeKeeper(before, x))" SelectedItemChanged="@(x => NoteSelection(before ? "KeeperBefore" : "KeeperAfter", x?.Name))"
                 ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
         </div>
         <div data-finop-field="@(before ? "StoreBefore" : "StoreAfter")">
             <ClaySelect TItem="StoreOption" TValue="int?" Value="@(before ? _model!.StoreBeforeId : _model!.StoreAfterId)"
                 DataSource="@(before ? _storeBeforeSource : _storeAfterSource)" Options="@(before ? _storeBeforeOptions : _storeAfterOptions)"
+                AdvancedSearch="@(context => SearchStore(before, context))"
                 ValueChanged="@(x => ChangeStore(before, x))" SelectedItemChanged="@(x => NoteSelection(before ? "StoreBefore" : "StoreAfter", x?.DisplayName))"
                 ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.DisplayName)" />
         </div>
-        <div data-finop-field="@(before ? "ProjectBefore" : "ProjectAfter")">
-            <ClaySelect TItem="BusinessProject" TValue="int?" Value="@(before ? _model!.ProjectBeforeId : _model!.ProjectAfterId)"
-                DataSource="@(before ? _projectBeforeSource : _projectAfterSource)" Options="@(before ? _projectBeforeOptions : _projectAfterOptions)"
-                ValueChanged="@(x => ChangeProject(before, x))" SelectedItemChanged="@(x => NoteSelection(before ? "ProjectBefore" : "ProjectAfter", x?.Name))"
-                ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
-        </div>
+        @if (_access?.CanUseProjects == true)
+        {
+            <div data-finop-field="@(before ? "ProjectBefore" : "ProjectAfter")">
+                <ClaySelect TItem="BusinessProject" TValue="int?" Value="@(before ? _model!.ProjectBeforeId : _model!.ProjectAfterId)"
+                    DataSource="@(before ? _projectBeforeSource : _projectAfterSource)" Options="@(before ? _projectBeforeOptions : _projectAfterOptions)"
+                    AdvancedSearch="@(context => SearchProject(before, context))"
+                    ValueChanged="@(x => ChangeProject(before, x))" SelectedItemChanged="@(x => NoteSelection(before ? "ProjectBefore" : "ProjectAfter", x?.Name))"
+                    ValueSelector="@(x => (int?)x.Id)" TextSelector="@(x => x.Name)" />
+            </div>
+        }
     </fieldset>;
 }

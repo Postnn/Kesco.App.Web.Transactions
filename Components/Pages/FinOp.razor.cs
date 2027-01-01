@@ -1,14 +1,18 @@
 using System.Globalization;
 using Clayzor.Lib.DALC;
 using Clayzor.Lib.Entities;
+using Clayzor.Lib.Entities.BProjects;
 using Clayzor.Lib.Entities.Inventory;
+using Clayzor.Lib.Entities.Stores;
 using Clayzor.Lib.Entities.Transactions;
+using Clayzor.Lib.Web.DBSelect.Transactions;
 using Clayzor.Lib.Web.Controls.Components;
 using Clayzor.Lib.Web.Controls.Components.Form;
 using Clayzor.Lib.Web.Controls.Components.Select;
 using Clayzor.Lib.Web.Controls.Services;
 using Kesco.App.Web.Transactions.Services;
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Routing;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Data.SqlClient;
 using Microsoft.JSInterop;
@@ -23,6 +27,7 @@ public partial class FinOp
     [Inject(Key = "DS_user")] private DbManager Users { get; set; } = null!;
     [Inject(Key = "DS_person")] private DbManager People { get; set; } = null!;
     [Inject(Key = "DS_resource")] private DbManager Resources { get; set; } = null!;
+    [Inject] private ClayFormWindowService Windows { get; set; } = null!;
 
     private readonly CancellationTokenSource _life = new();
     private FinOpEntry _entry = new();
@@ -30,13 +35,15 @@ public partial class FinOp
     private TransactionAccess? _access;
     private string? _error;
     private IReadOnlyList<string> _errors = [];
-    private bool _loaded, _busy, _unknown, _done, _closing, _pendingReturn;
+    private bool _loaded, _busy, _unknown, _done, _closing, _pendingReturn, _navigationPending, _swapRunning;
     private int? _pendingResultId;
     private string? _pendingParentRefresh;
     private long _edit;
+    private bool _allowConfirmedNavigation;
 
     private bool Writable => !_done && !_unknown && _access is not null &&
-        (_entry.IsNew ? _access.CanCreate : _access.CanEdit && _access.CanWriteGroup(_original?.GroupId));
+        (_entry.IsNew ? _access.CanCreate : _access.CanEdit && Session?.CurrentUser is { } current &&
+            _original is not null && _access.CanWriteGroup(current, _original.GroupId, _original, _original));
 
     /// <inheritdoc />
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -46,18 +53,23 @@ public partial class FinOp
             await InitializeDraft();
             return;
         }
+        await LoadRouteAsync();
+    }
+
+    private async Task LoadRouteAsync()
+    {
+        _loaded = false;
         try
         {
             await Session.RequireAsync(Auth, _life.Token);
             ThrowIfStopped();
             _entry = FinOpEntry.Parse(new Uri(Nav.Uri));
-            InitializeSources();
             _access = await Directory.AccessAsync(Documents, Users, await Principal(), _life.Token);
             ThrowIfStopped();
             if (!_access.CanBrowse) throw new UnauthorizedAccessException("Нет доступа к финансовым операциям.");
             (_types, _) = await TransactionCatalog.ReadDocumentsAsync(Documents, _life.Token);
             ThrowIfStopped();
-            _concreteTypes = _types.Where(x => x.Id >= 0 && _access.CanWriteGroup(x.GroupId)).ToArray();
+            _concreteTypes = _types.Where(x => x.Id >= 0 && CanSelectType(x)).ToArray();
             _currencies = await TransactionCatalog.ReadCurrenciesAsync(Resources, _life.Token);
             ThrowIfStopped();
             var loaded = _entry.Id > 0
@@ -68,22 +80,24 @@ public partial class FinOp
             _model = _original.Clone();
             _keeperBefore = _model.KeeperBeforeId;
             _keeperAfter = _model.KeeperAfterId;
+            InitializeSources();
             ApplyType(_model.TypeId, false);
+            await RefreshDocumentCreateUrls();
+            await RefreshContractType();
             if (Writable && _entry.SourceDocumentId is int source)
             {
                 if (!await AllowDuplicate(source))
-                    _error = "Создание по документу отменено: операция с этим документом уже существует.";
-                else
                 {
-                    await FillDocument(source, true);
-                    _duplicateConsent = (source, _edit);
+                    _operationsStale = true;
+                    _error = "Создание по документу отменено: операция с этим документом уже существует.";
                 }
+                else await FillDocument(source, true);
             }
             _loaded = true;
         }
         catch (OperationCanceledException) when (_life.IsCancellationRequested || _done) { }
         catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException) { _error = ex.Message; }
-        catch (SqlException) { _error = "Не удалось загрузить финансовую операцию. Подробности доступны в сообщении об ошибке БД."; }
+        catch (SqlException) { _error = null; }
         finally { if (!_life.IsCancellationRequested && !_done) _loaded = true; }
         if (!_life.IsCancellationRequested && !_done) await InvokeAsync(StateHasChanged);
     }
@@ -117,11 +131,20 @@ public partial class FinOp
         if (_pendingLookups == 0) QueueDraftSave();
     }
 
-    private void Set(Action<FinancialTransaction> change, bool storeContext = false)
+    private void Set(Action<FinancialTransaction> change, bool storeContext = false, bool preservePlan = false)
     {
         if (!Writable || _busy || _model is null) return;
         change(_model);
-        if (_operations.Count > 1 || _correctionOriginals.Count > 0 || _sourceStamps.Count > 0) _operationsStale = true;
+        if (_operations.Count > 1 || _correctionOriginals.Count > 0 || _sourceStamps.Count > 0)
+        {
+            if (!preservePlan) _operationsStale = true;
+        }
+        if (!_operationsStale && _operations.Count > 0 && _primaryIndex >= 0 && _primaryIndex < _operations.Count)
+        {
+            var operations = _operations.ToArray();
+            operations[_primaryIndex] = _model.Clone();
+            _operations = operations;
+        }
         _edit++;
         _errors = [];
         _error = null;
@@ -131,9 +154,28 @@ public partial class FinOp
 
     private async Task ChangeType(int? id)
     {
+        _documentCalculation = false;
         Set(row => row.TypeId = id);
         ApplyType(id, true);
+        await RefreshDocumentCreateUrls();
         await RecalculateRub();
+    }
+
+    private async Task ChangeLoanType(int? id)
+    {
+        if (!Writable || _busy || !ShowLoanSwitch || id is not ((int)ТипыТранзакций.Оплата_процентов or
+            (int)ТипыТранзакций.Заём)) return;
+        await ChangeType(id);
+    }
+
+    private async Task RefreshContractType()
+    {
+        var contract = _model?.ContractDocumentId;
+        _contractTypeId = null;
+        if (contract is not > 0) return;
+        var edit = _edit;
+        var type = await TransactionFill.SourceTypeAsync(Documents, contract.Value, _life.Token);
+        if (edit == _edit && _model?.ContractDocumentId == contract) _contractTypeId = type;
     }
 
     private void ApplyType(int? id, bool userChange)
@@ -141,21 +183,22 @@ public partial class FinOp
         if (_model is null) return;
         var previousGroup = _model.GroupId;
         _concreteTypes = _types.Where(x => x.Id >= 0 &&
-            (_access?.CanWriteGroup(x.GroupId) == true || _model.TypeId == x.Id)).ToArray();
+            (CanSelectType(x) || _model.TypeId == x.Id)).ToArray();
         _model.GroupId = _types.SingleOrDefault(x => x.Id == id)?.GroupId;
         if (userChange && _model.TypeId is 1 or 6 or 7) _model.ResourceId = _model.CurrencyId;
-        if (userChange && previousGroup != _model.GroupId) RefreshStoreContexts();
+        if (userChange) RefreshStoreContexts();
         if (userChange) RefreshDocumentContexts();
         ApplyOptions();
     }
 
     private async Task ChangeDocument(string key, int? id)
     {
-        if (!Writable || _busy) return;
+        if (!Writable || _busy || _model is null || id == CurrentDocumentId(key) && !_operationsStale) return;
+        if (key == "Contract") _contractTypeId = null;
         BeginLookup();
         try
         {
-            if (id.HasValue && !await AllowDuplicate(id.Value)) return;
+            if (key == "Proof" && id.HasValue && !await AllowDuplicate(id.Value)) return;
             Set(row =>
             {
                 switch (key)
@@ -187,16 +230,34 @@ public partial class FinOp
                     }
                 }
             }
-            if (id.HasValue)
-            {
-                await FillDocument(id.Value);
-                _duplicateConsent = (id.Value, _edit);
-            }
+            if (id.HasValue) await FillDocument(id.Value);
+            if (key == "Contract") await RefreshContractType();
         }
-        catch (Exception ex) when (ex is SqlException or FormatException)
-        { _error = ex is FormatException ? ex.Message : "Не удалось прочитать документ-источник. Ввод сохранён."; }
+        catch (Exception ex) when (ex is SqlException or FormatException or UnauthorizedAccessException)
+        {
+            _operationsStale = true;
+            _error = ex is SqlException ? null : ex.Message;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _operationsStale = true;
+            _error = "Не удалось выполнить расчёт по документу. Смешанная модель не может быть сохранена.";
+        }
+        catch (OperationCanceledException) when (!_life.IsCancellationRequested)
+        {
+            _operationsStale = true;
+        }
         finally { EndLookup(); }
     }
+
+    private int? CurrentDocumentId(string key) => key switch
+    {
+        "Basis" => _model?.BasisDocumentId,
+        "Proof" => _model?.ProofDocumentId,
+        "Contract" => _model?.ContractDocumentId,
+        "Annex" => _model?.AnnexDocumentId,
+        _ => throw new ArgumentOutOfRangeException(nameof(key))
+    };
 
     private async Task FillDocument(int id, bool initialEntry = false)
     {
@@ -210,7 +271,11 @@ public partial class FinOp
             {
                 var plan = await TransactionFill.BuildCorrectionSetAsync(Documents, People, Resources, Users,
                     await Principal(), id, type, _life.Token);
-                if (edit != _edit) return;
+                if (edit != _edit)
+                {
+                    _operationsStale = true;
+                    return;
+                }
                 if (!await ConfirmCorrection(plan))
                 {
                     _operations = [];
@@ -225,12 +290,16 @@ public partial class FinOp
                 _sourceStamps = plan.SourceStamps;
                 _primaryIndex = plan.PrimaryIndex;
                 _operationsStale = false;
+                _documentCalculation = true;
                 _model = plan.Rows[plan.PrimaryIndex].Clone();
                 _edit++;
+                RefreshDuplicateConsent(id);
                 ApplyType(_model.TypeId, false);
                 RefreshStoreContexts();
                 RefreshDocumentContexts();
                 QueueDraftSave();
+                await RefreshDocumentCreateUrls();
+                await RefreshContractType();
                 return;
             }
         }
@@ -238,13 +307,13 @@ public partial class FinOp
             (int)ТипыДокументов.Мемориальный_ордер)
         {
             var context = await TransactionFill.PaymentTypeContextAsync(Documents, People, id, _life.Token);
-            if (edit != _edit) return;
+            if (edit != _edit) { _operationsStale = true; return; }
             var choice = await ChoosePaymentType(TransactionCreationRules.PaymentTypes(context));
-            if (edit != _edit) return;
+            if (edit != _edit) { _operationsStale = true; return; }
             if (choice is not int selected)
             {
                 _operations = [];
-                _operationsStale = false;
+                _operationsStale = true;
                 _error = "Выбор типа отменён. Документ-источник не применён; финансовая запись не выполнялась.";
                 return;
             }
@@ -254,25 +323,31 @@ public partial class FinOp
             _model = selectedModel;
         }
         var result = await TransactionFill.FillAsync(Documents, People, Resources, _model, id, _life.Token);
-        if (edit != _edit) return;
+        if (edit != _edit) { _operationsStale = true; return; }
         _correctionOriginals = [];
         _sourceStamps = new Dictionary<int, DateTime>();
         _primaryIndex = result.PrimaryOperationIndex;
         if (!result.Applied)
         {
             _operations = [];
+            _operationsStale = true;
             if (result.DeferredReason is not null) _error = result.DeferredReason;
             return;
         }
         _operations = result.Operations;
         _operationsStale = false;
+        _documentCalculation = type is (int)ТипыДокументов.Платёжное_поручение or
+            (int)ТипыДокументов.SWIFT or (int)ТипыДокументов.Мемориальный_ордер;
         _model = result.Model;
         _edit++;
+        RefreshDuplicateConsent(id);
         ApplyType(_model.TypeId, false);
         RefreshStoreContexts();
         RefreshDocumentContexts();
         QueueDraftSave();
-        await RecalculateRub();
+        await RefreshDocumentCreateUrls();
+        if (!_documentCalculation) await RecalculateRub();
+        await RefreshContractType();
     }
 
     private async Task<int?> ChoosePaymentType(IReadOnlyList<TransactionTypeChoice> choices)
@@ -297,10 +372,19 @@ public partial class FinOp
         return await dialog.Result is { Canceled: false, Data: true };
     }
 
+    private void RefreshDuplicateConsent(int id)
+    {
+        if (_duplicateConsent?.Id == id) _duplicateConsent = (id, _edit);
+    }
+
     private async Task<bool> AllowDuplicate(int id)
     {
         var duplicates = await TransactionCreationRules.DuplicatesAsync(Documents, id, _entry.Id, _life.Token);
-        return duplicates.Count == 0 || await ConfirmDuplicateChoice();
+        if (duplicates.Count == 0) return true;
+        if (!await ConfirmDuplicateChoice()) return false;
+        _duplicateConsent = (id, _edit);
+        _duplicateRowTokens[id] = TransactionDuplicateConfirmationRequiredException.CompositionToken(id, duplicates);
+        return true;
     }
 
     private async Task<bool> ConfirmDuplicateChoice()
@@ -322,6 +406,7 @@ public partial class FinOp
     }
     private async Task ChangeAmount(decimal? value)
     {
+        _documentCalculation = false;
         Set(row =>
         {
             row.Amount = value;
@@ -332,11 +417,16 @@ public partial class FinOp
     private void ChangeRub(decimal? value)
     {
         CancelConversion();
-        Set(row => row.AmountRub = value);
+        Set(row => row.AmountRub = value, preservePlan: true);
     }
-    private void ChangeQuantity(decimal? value) => Set(row => row.Quantity = value, true);
+    private void ChangeQuantity(decimal? value)
+    {
+        _documentCalculation = false;
+        Set(row => row.Quantity = value, true);
+    }
     private async Task ChangeCurrency(int? value)
     {
+        _documentCalculation = false;
         Set(row =>
         {
             row.CurrencyId = value;
@@ -347,10 +437,11 @@ public partial class FinOp
     }
     private async Task ChangeResource(int? value)
     {
+        _documentCalculation = false;
         Set(row => row.ResourceId = value, true);
         await RecalculateRub();
     }
-    private void ChangeDescription(string? value) => Set(row => row.Description = value ?? "");
+    private void ChangeDescription(string? value) => Set(row => row.Description = value ?? "", preservePlan: true);
 
     private void CancelConversion()
     {
@@ -394,7 +485,7 @@ public partial class FinOp
             if (version == _conversionVersion && edit == _edit && _model is not null)
             {
                 _model.AmountRub = null;
-                _error = "Не удалось определить курс. Введённые поля сохранены; подробности доступны в ошибке БД.";
+                _error = null;
             }
         }
         finally
@@ -410,7 +501,7 @@ public partial class FinOp
     }
 
     private async Task<ClaySelectExternalResult<PersonLookup, int?>?> SearchPerson(bool before,
-        ClaySelectAdvancedSearchContext context)
+        ClaySelectAdvancedSearchContext context, bool keeper = false)
     {
         if (!Writable || _busy) return null;
         if (!Uri.TryCreate(Config["URI_person_search"], UriKind.Absolute, out var address) ||
@@ -419,7 +510,8 @@ public partial class FinOp
             _error = "Не настроен адрес расширенного поиска лиц.";
             return null;
         }
-        var initial = before ? _model?.PersonBeforeId : _model?.PersonAfterId;
+        var initial = keeper ? before ? _keeperBefore : _keeperAfter :
+            before ? _model?.PersonBeforeId : _model?.PersonAfterId;
         BeginLookup();
         try
         {
@@ -430,12 +522,12 @@ public partial class FinOp
             await AdvancedSearch.OpenItemAsync<PersonLookup, int?>(url,
                 (id, name) => new PersonLookup { Id = id, Name = name }, async (result, token) =>
                 {
-                    var current = before ? _model?.PersonBeforeId : _model?.PersonAfterId;
+                    var current = keeper ? before ? _keeperBefore : _keeperAfter : before ? _model?.PersonBeforeId : _model?.PersonAfterId;
                     if (current != initial || !Writable || _done || token.IsCancellationRequested ||
                         _life.IsCancellationRequested) return ClaySelectReturnDecision.Stale;
                     var decision = await context.ApplyAsync(result, token);
                     if (decision != ClaySelectReturnDecision.Accepted || result.Item is null) return decision;
-                    var actual = before ? _model?.PersonBeforeId : _model?.PersonAfterId;
+                    var actual = keeper ? before ? _keeperBefore : _keeperAfter : before ? _model?.PersonBeforeId : _model?.PersonAfterId;
                     return actual == result.Item.Id ? decision : ClaySelectReturnDecision.Indeterminate;
                 }, _life.Token);
         }
@@ -446,6 +538,238 @@ public partial class FinOp
         }
         finally { EndLookup(); }
         return null;
+    }
+
+    private async Task<ClaySelectExternalResult<StoreOption, int?>?> SearchStore(bool before,
+        ClaySelectAdvancedSearchContext context)
+    {
+        if (!Writable || _busy) return null;
+        if (!ExternalAddress(Config["URI_store_search"], out var address))
+        {
+            _error = "Не настроен адрес расширенного поиска складов.";
+            return null;
+        }
+        var initial = before ? _model?.StoreBeforeId : _model?.StoreAfterId;
+        var edit = _edit;
+        BeginLookup();
+        try
+        {
+            var url = QueryHelpers.AddQueryString(address.AbsoluteUri, new Dictionary<string, string?>
+            {
+                ["clid"] = "23", ["Search"] = context.SearchText, ["StoreKindType"] = "1",
+                ["StoreManager"] = (before ? _model?.PersonBeforeId : _model?.PersonAfterId)?.ToString(CultureInfo.InvariantCulture),
+                ["StoreResource"] = _model?.ResourceId is > 0 ? _model.ResourceId.Value.ToString(CultureInfo.InvariantCulture) : null,
+                ["StoreKeeper"] = (before ? _keeperBefore : _keeperAfter)?.ToString(CultureInfo.InvariantCulture),
+                ["StoreActual"] = (_model?.Date ?? DateTime.Today).ToString("yyyyMMdd", CultureInfo.InvariantCulture)
+            });
+            await AdvancedSearch.OpenItemAsync<StoreOption, int?>(url,
+                (id, name) => new StoreOption { Id = id, Name = name }, async (result, token) =>
+                {
+                    var current = before ? _model?.StoreBeforeId : _model?.StoreAfterId;
+                    if (current != initial || edit != _edit || !Writable || _done || token.IsCancellationRequested)
+                        return ClaySelectReturnDecision.Stale;
+                    if (result.Item is null) return ClaySelectReturnDecision.Rejected;
+                    var selected = (await TransactionParties.StoresAsync(People, StoreScope(before), "",
+                        result.Item.Id, 1, token)).SingleOrDefault();
+                    if (selected is null) return ClaySelectReturnDecision.Rejected;
+                    if (selected.Id == initial) return ClaySelectReturnDecision.Accepted;
+                    var decision = await context.ApplyAsync(ClaySelectExternalResult<StoreOption, int?>.FromItem(selected), token);
+                    var actual = before ? _model?.StoreBeforeId : _model?.StoreAfterId;
+                    return decision == ClaySelectReturnDecision.Accepted && actual == selected.Id
+                        ? decision : ClaySelectReturnDecision.Indeterminate;
+                }, _life.Token);
+        }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException or FormatException)
+        {
+            if (!_life.IsCancellationRequested) _error = "Не удалось открыть справочник складов или принять его ответ.";
+        }
+        finally { EndLookup(); }
+        return null;
+    }
+
+    private async Task<ClaySelectExternalResult<BusinessProject, int?>?> SearchProject(bool before,
+        ClaySelectAdvancedSearchContext context)
+    {
+        if (!Writable || _busy || _access?.CanUseProjects != true) return null;
+        if (!ExternalAddress(Config["URI_bproject_search"], out var address))
+        {
+            _error = "Не настроен адрес расширенного поиска бизнес-проектов.";
+            return null;
+        }
+        var initial = before ? _model?.ProjectBeforeId : _model?.ProjectAfterId;
+        var edit = _edit;
+        BeginLookup();
+        try
+        {
+            var url = QueryHelpers.AddQueryString(address.AbsoluteUri, new Dictionary<string, string?>
+            {
+                ["clid"] = "24", ["search"] = context.SearchText
+            });
+            await AdvancedSearch.OpenItemAsync<BusinessProject, int?>(url,
+                (id, name) => new BusinessProject { Id = id, Name = name }, async (result, token) =>
+                {
+                    var current = before ? _model?.ProjectBeforeId : _model?.ProjectAfterId;
+                    if (current != initial || edit != _edit || !Writable || _done || token.IsCancellationRequested)
+                        return ClaySelectReturnDecision.Stale;
+                    if (result.Item is null) return ClaySelectReturnDecision.Rejected;
+                    var source = before ? _projectBeforeSource : _projectAfterSource;
+                    var selected = source is null ? null : await source.GetByIdAsync(result.Item.Id, token);
+                    if (selected is null) return ClaySelectReturnDecision.Rejected;
+                    if (selected.Id == initial) return ClaySelectReturnDecision.Accepted;
+                    var decision = await context.ApplyAsync(ClaySelectExternalResult<BusinessProject, int?>.FromItem(selected), token);
+                    var actual = before ? _model?.ProjectBeforeId : _model?.ProjectAfterId;
+                    return decision == ClaySelectReturnDecision.Accepted && actual == selected.Id
+                        ? decision : ClaySelectReturnDecision.Indeterminate;
+                }, _life.Token);
+        }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException or FormatException)
+        {
+            if (!_life.IsCancellationRequested) _error = "Не удалось открыть справочник проектов или принять его ответ.";
+        }
+        finally { EndLookup(); }
+        return null;
+    }
+
+    private static bool ExternalAddress(string? configured, out Uri address) =>
+        Uri.TryCreate(configured, UriKind.Absolute, out address!) && address.Scheme is "http" or "https" &&
+        address.UserInfo.Length == 0 && address.Fragment.Length == 0;
+
+    private Func<TransactionDocumentLookup, Task>? DocumentViewHandler() =>
+        ExternalAddress(Config["URI_doc_form"], out _) ? ViewDocument : null;
+
+    private Func<ClaySelectAdvancedSearchContext,
+        Task<ClaySelectExternalResult<TransactionDocumentLookup, int?>?>>? DocumentAdvancedHandler(string key) =>
+        ExternalAddress(Config["URI_doc_search"], out _)
+            ? context => SearchDocument(key, context)
+            : null;
+
+    private Func<ClaySelectAdvancedSearchContext,
+        Task<ClaySelectExternalResult<TransactionDocumentLookup, int?>?>>? DocumentCreateHandler(string key) =>
+        Config["Transactions:DocumentCreateReturn"] == "ClaySelect" && _documentCreateUrls.ContainsKey(key)
+            ? context => CreateDocument(key, context) : null;
+
+    private TransactionDocumentSelectDataSource? DocumentSource(string key) => key switch
+    {
+        "Basis" => _basisDocuments,
+        "Proof" => _proofDocuments,
+        "Contract" => _contractDocuments,
+        "Annex" => _annexDocuments,
+        _ => null
+    };
+
+    private async Task<ClaySelectExternalResult<TransactionDocumentLookup, int?>?> SearchDocument(string key,
+        ClaySelectAdvancedSearchContext context)
+    {
+        if (!Writable || _busy || !ExternalAddress(Config["URI_doc_search"], out var address)) return null;
+        var initial = CurrentDocumentId(key);
+        var edit = _edit;
+        BeginLookup();
+        try
+        {
+            var scope = DocumentScope((TransactionDocumentKind)Enum.Parse<TransactionDocumentKind>(key));
+            var parameters = new Dictionary<string, string?>
+            {
+                ["search"] = context.SearchText,
+                ["types"] = string.Join(',', TransactionDocuments.FixedTypes(scope.Kind, scope.TransactionTypeId)),
+                ["persons"] = string.Join(',', new[] { scope.PersonBeforeId, scope.PersonAfterId }
+                    .Where(x => x.HasValue).Select(x => x!.Value)),
+                ["linkedDoc"] = scope.ContractDocumentId?.ToString(CultureInfo.InvariantCulture)
+            };
+            if (scope.Kind is TransactionDocumentKind.Basis or TransactionDocumentKind.Proof &&
+                scope.TransactionTypeId is (int)ТипыТранзакций.Оплата or (int)ТипыТранзакций.Реализация)
+                parameters["Выполнен"] = "1";
+            var url = QueryHelpers.AddQueryString(address.AbsoluteUri, parameters);
+            await AdvancedSearch.OpenItemAsync<TransactionDocumentLookup, int?>(url,
+                (id, name) => new TransactionDocumentLookup { Id = id, Name = name }, async (result, token) =>
+                {
+                    if (CurrentDocumentId(key) != initial || edit != _edit || !Writable || _done ||
+                        token.IsCancellationRequested) return ClaySelectReturnDecision.Stale;
+                    if (result.Item is null) return ClaySelectReturnDecision.Rejected;
+                    if (result.Item.Id == initial) return ClaySelectReturnDecision.Accepted;
+                    var selected = DocumentSource(key) is { } source
+                        ? await source.GetByIdAsync(result.Item.Id, token) : null;
+                    if (selected is null) return ClaySelectReturnDecision.Rejected;
+                    var decision = await context.ApplyAsync(
+                        ClaySelectExternalResult<TransactionDocumentLookup, int?>.FromItem(selected), token);
+                    return decision == ClaySelectReturnDecision.Accepted && CurrentDocumentId(key) == selected.Id
+                        ? decision : ClaySelectReturnDecision.Indeterminate;
+                }, _life.Token);
+        }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (SqlException) { }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException or FormatException)
+        {
+            if (!_life.IsCancellationRequested) _error = "Не удалось открыть поиск документов или принять его ответ.";
+        }
+        finally { EndLookup(); }
+        return null;
+    }
+
+    private async Task<ClaySelectExternalResult<TransactionDocumentLookup, int?>?> CreateDocument(string key,
+        ClaySelectAdvancedSearchContext context)
+    {
+        if (!Writable || _busy || !_documentCreateUrls.TryGetValue(key, out var configured) ||
+            !ExternalAddress(configured, out var address)) return null;
+        var initial = CurrentDocumentId(key);
+        var edit = _edit;
+        BeginLookup();
+        try
+        {
+            var url = QueryHelpers.AddQueryString(address.AbsoluteUri, "search", context.SearchText);
+            await AdvancedSearch.OpenItemAsync<TransactionDocumentLookup, int?>(url,
+                (id, name) => new TransactionDocumentLookup { Id = id, Name = name }, async (result, token) =>
+                {
+                    if (CurrentDocumentId(key) != initial || edit != _edit || !Writable || _done ||
+                        token.IsCancellationRequested) return ClaySelectReturnDecision.Stale;
+                    if (result.Item is null) return ClaySelectReturnDecision.Rejected;
+                    var selected = DocumentSource(key) is { } source
+                        ? await source.GetByIdAsync(result.Item.Id, token) : null;
+                    if (selected is null) return ClaySelectReturnDecision.Rejected;
+                    return await context.ApplyAsync(
+                        ClaySelectExternalResult<TransactionDocumentLookup, int?>.FromItem(selected), token);
+                }, _life.Token);
+        }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { }
+        catch (SqlException) { }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException or FormatException)
+        {
+            if (!_life.IsCancellationRequested) _error = "Не удалось создать или выбрать связанный документ.";
+        }
+        finally { EndLookup(); }
+        return null;
+    }
+
+    private async Task ViewDocument(TransactionDocumentLookup item)
+    {
+        if (item.Id <= 0) return;
+        if (!ExternalAddress(Config["URI_doc_form"], out var address))
+        {
+            _error = "Не настроен адрес карточки документа.";
+            return;
+        }
+        try
+        {
+            var url = QueryHelpers.AddQueryString(address.AbsoluteUri, "id", item.Id.ToString(CultureInfo.InvariantCulture));
+            if (!await Windows.OpenAsync(url, $"transaction-document-{item.Id}", _life.Token))
+                _error = "Не удалось открыть карточку документа.";
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            _error = "Не удалось открыть карточку документа.";
+        }
+    }
+
+    private async Task RefreshDocumentCreateUrls()
+    {
+        _documentCreateUrls.Clear();
+        foreach (var key in new[] { "Basis", "Proof", "Contract", "Annex" })
+        {
+            var kind = Enum.Parse<TransactionDocumentKind>(key);
+            var url = await TransactionDocuments.CreateAddressAsync(Documents, kind, _model?.TypeId, _life.Token);
+            if (ExternalAddress(url, out _)) _documentCreateUrls[key] = url!;
+        }
     }
 
     private async Task ChangePerson(bool before, int? value)
@@ -467,6 +791,7 @@ public partial class FinOp
                     if (value is null) { row.StoreAfterId = null; row.ProjectAfterId = null; }
                 }
             }, true);
+            ApplyType(_model.TypeId, false);
             RefreshDocumentContexts();
             if (value is null) return;
             var edit = _edit;
@@ -475,7 +800,7 @@ public partial class FinOp
             Set(row => { if (before) row.ProjectBeforeId = project; else row.ProjectAfterId = project; });
             await ReconcileStore(before);
         }
-        catch (Exception ex) when (ex is SqlException or FormatException) { _error = ex is FormatException ? ex.Message : "Не удалось обновить связанные поля. Ввод сохранён."; }
+        catch (Exception ex) when (ex is SqlException or FormatException) { _error = ex is FormatException ? ex.Message : null; }
         finally { EndLookup(); }
     }
 
@@ -489,7 +814,7 @@ public partial class FinOp
             Set(row => { if (before) row.KeeperBeforeId = value; else row.KeeperAfterId = value; }, true);
             await ReconcileStore(before);
         }
-        catch (SqlException) { _error = "Не удалось проверить склад по хранителю. Ввод сохранён."; }
+        catch (SqlException) { }
         finally { EndLookup(); }
     }
 
@@ -519,6 +844,7 @@ public partial class FinOp
                     if (context.ManagerId.HasValue) row.PersonAfterId = context.ManagerId;
                 }
             }, true);
+            ApplyType(_model.TypeId, false);
             RefreshDocumentContexts();
             var person = before ? _model!.PersonBeforeId : _model!.PersonAfterId;
             if (person is null) return;
@@ -527,7 +853,7 @@ public partial class FinOp
             if (edit != _edit) return;
             Set(row => { if (before) row.ProjectBeforeId = project; else row.ProjectAfterId = project; });
         }
-        catch (Exception ex) when (ex is SqlException or FormatException) { _error = ex is FormatException ? ex.Message : "Не удалось прочитать контекст склада. Ввод сохранён."; }
+        catch (Exception ex) when (ex is SqlException or FormatException) { _error = ex is FormatException ? ex.Message : null; }
         finally { EndLookup(); }
     }
 
@@ -557,9 +883,19 @@ public partial class FinOp
         if (before) row.ProjectBeforeId = value; else row.ProjectAfterId = value;
     });
 
+    private async Task PersonTextInput(bool before, ChangeEventArgs args)
+    {
+        if (!Writable || _busy || _swapRunning || _model?.PersonBeforeId is not int first ||
+            _model.PersonAfterId is not int second || first == second) return;
+        var text = args.Value?.ToString() ?? "";
+        if (text.Length > 0 && text.Equals(Text(before ? "PersonAfter" : "PersonBefore"), StringComparison.Ordinal))
+            await Swap();
+    }
+
     private async Task Swap()
     {
-        if (_model is null || !Writable || _busy) return;
+        if (_model is null || !Writable || _busy || _swapRunning) return;
+        _swapRunning = true;
         BeginLookup();
         try
         {
@@ -571,16 +907,36 @@ public partial class FinOp
                 (row.KeeperBeforeId, row.KeeperAfterId) = (row.KeeperAfterId, row.KeeperBeforeId);
             }, true);
             (_keeperBefore, _keeperAfter) = (_keeperAfter, _keeperBefore);
+            ApplyType(_model.TypeId, false);
             SwapText("PersonBefore", "PersonAfter");
             SwapText("KeeperBefore", "KeeperAfter");
             SwapText("StoreBefore", "StoreAfter");
             SwapText("ProjectBefore", "ProjectAfter");
             RefreshDocumentContexts();
+            if (_model.ContractDocumentId is int contractId)
+            {
+                var edit = _edit;
+                var contract = await TransactionParties.ContractStoresAsync(Documents, contractId, _life.Token);
+                if (edit != _edit || contract is null) return;
+                var before = TransactionParties.MatchContractStore(contract, _model.PersonBeforeId);
+                var after = TransactionParties.MatchContractStore(contract, _model.PersonAfterId);
+                Set(row =>
+                {
+                    if (before.Matched) row.StoreBeforeId = before.StoreId;
+                    if (after.Matched) row.StoreAfterId = after.StoreId;
+                }, true);
+                if (before.Matched) NoteSelection("StoreBefore", null);
+                if (after.Matched) NoteSelection("StoreAfter", null);
+            }
             await ReconcileStore(true);
             await ReconcileStore(false);
         }
-        catch (SqlException) { _error = "Не удалось уточнить склады после обмена. Ввод сохранён."; }
-        finally { EndLookup(); }
+        catch (SqlException) { }
+        finally
+        {
+            _swapRunning = false;
+            EndLookup();
+        }
     }
 
     private void SwapText(string before, string after) =>
@@ -595,9 +951,13 @@ public partial class FinOp
         return await JS.InvokeAsync<bool>("transactionsEditor.pendingInput", _life.Token, _editorRoot, expected);
     }
 
-    private async Task<ClayEditorState?> ReadState()
+    private Task<ClayEditorState?> ReadState() => ReadStateCore(false);
+
+    private async Task<ClayEditorState?> ReadStateCore(bool abandonDelivery)
     {
-        if (_busy || _lookupBusy || _recalculating || _done || _model is null) return null;
+        if (_busy || _lookupBusy || _recalculating || _done) return null;
+        if (_model is null)
+            return _loaded ? new(false, 0, _edit, null, _inputRevision) : null;
         var edit = _edit;
         var input = _inputRevision;
         try
@@ -605,7 +965,8 @@ public partial class FinOp
             _rawPending = await PendingInput();
             var draft = await DraftState();
             if (edit != _edit || input != _inputRevision || _busy || _done) return null;
-            return new(Modified || _rawPending || draft?.HasRaw == true || _unknown || _draftConflict || _draftCleanupPending,
+            return new(Modified || _rawPending || _unknown || _draftConflict || _draftRestorePending ||
+                _draftCleanupPending || !abandonDelivery && (_pendingResultId.HasValue || _pendingParentRefresh is not null),
                 0, edit, draft?.Revision, input);
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
@@ -629,6 +990,7 @@ public partial class FinOp
         _busy = true;
         try
         {
+            _entry = FinOpEntry.Parse(new Uri(Nav.Uri));
             _access = await Directory.AccessAsync(Documents, Users, await Principal(), _life.Token);
             ThrowIfStopped();
             var fresh = _entry.IsNew ? NewTransaction() :
@@ -637,17 +999,20 @@ public partial class FinOp
             var freshModel = fresh.Clone();
             if (!await ReplaceDraft(fresh, freshModel, true)) return;
             ThrowIfStopped();
+            if (_basisDocuments is null) InitializeSources();
             _original = fresh;
             _model = freshModel;
             _keeperBefore = _model.KeeperBeforeId;
             _keeperAfter = _model.KeeperAfterId;
             _selectedText.Clear();
             _duplicateConsent = null;
+            _duplicateRowTokens.Clear();
             _operations = [];
             _correctionOriginals = [];
             _sourceStamps = new Dictionary<int, DateTime>();
             _primaryIndex = 0;
             _operationsStale = false;
+            _documentCalculation = false;
             _errors = [];
             _error = null;
             _draftConflict = _draftRestorePending = _draftCleanupPending = false;
@@ -656,10 +1021,12 @@ public partial class FinOp
             ApplyType(_model.TypeId, false);
             RefreshStoreContexts();
             RefreshDocumentContexts();
+            await RefreshDocumentCreateUrls();
+            await RefreshContractType();
         }
         catch (OperationCanceledException) when (_life.IsCancellationRequested || _done) { }
         catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException) { _error = ex.Message; }
-        catch (SqlException) { _error = "Не удалось перечитать операцию. Введённые значения сохранены."; }
+        catch (SqlException) { }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
         { _error = "Не удалось применить сброс черновика. Введённые значения сохранены; повторите решение."; }
         finally { _busy = false; }
@@ -678,7 +1045,7 @@ public partial class FinOp
             _draftConflict || _draftRestorePending || _draftCleanupPending) return;
         var edit = _edit;
         var input = _inputRevision;
-        var acknowledgedDocuments = new HashSet<int>();
+        var acknowledgedDuplicates = new HashSet<string>();
         _busy = true;
         _error = null;
         try
@@ -687,8 +1054,9 @@ public partial class FinOp
             {
                 if (await PendingInput()) throw new FormatException("Завершите ввод поля перед сохранением.");
                 if (edit != _edit || input != _inputRevision) return;
-                TransactionWriteCoordinator.NormalizeForSave(_model);
-                _errors = TransactionWriteCoordinator.Validate(_model);
+                var validationTarget = _model.Clone();
+                TransactionWriteCoordinator.NormalizeForSave(validationTarget, _documentCalculation);
+                _errors = TransactionWriteCoordinator.Validate(validationTarget);
                 if (_errors.Count > 0) return;
                 if (_draft is not null)
                 {
@@ -702,9 +1070,10 @@ public partial class FinOp
                 {
                     if (!await AllowDuplicate(duplicateId.Value)) return;
                     if (edit != _edit || input != _inputRevision) return;
-                    _duplicateConsent = (duplicateId.Value, edit);
                 }
-                if (duplicateId is > 0 && _duplicateConsent == (duplicateId.Value, edit)) acknowledgedDocuments.Add(duplicateId.Value);
+                if (duplicateId is > 0 && _duplicateConsent == (duplicateId.Value, edit) &&
+                    _duplicateRowTokens.TryGetValue(duplicateId.Value, out var duplicateToken))
+                    acknowledgedDuplicates.Add(duplicateToken);
                 var original = _entry.IsNew ? null : _original;
                 var target = _model.Clone();
                 var principal = await Principal();
@@ -713,12 +1082,24 @@ public partial class FinOp
                 TransactionWriteResult result;
                 try
                 {
-                    if (!_entry.IsNew && _operations.Count > 1 && _sourceStamps.Count == 0)
-                        throw new FormatException("Дополнительные операции существующей карточки требуют отдельного плана замены; запись не выполнялась.");
                     if (_sourceStamps.Count > 0)
                     {
                         var set = await TransactionWriteCoordinator.ReplaceSetAsync(Documents, Users, People, principal,
-                            _correctionOriginals, _operations, acknowledged, acknowledgedDocuments, _sourceStamps, _life.Token);
+                            _correctionOriginals, _operations, acknowledged, acknowledgedDuplicates, _sourceStamps, _life.Token,
+                            preserveDocumentCalculation: _documentCalculation);
+                        var index = set.Ids.Count > 0 ? Math.Min(_primaryIndex, set.Ids.Count - 1) : 0;
+                        result = new TransactionWriteResult
+                        {
+                            Status = set.Status,
+                            Id = set.Ids.Count > 0 ? set.Ids[index] : 0,
+                            Transaction = set.Rows.Count > index ? set.Rows[index] : null
+                        };
+                    }
+                    else if (!_entry.IsNew && _operations.Count > 1)
+                    {
+                        var set = await TransactionWriteCoordinator.UpdateSetAsync(Documents, Users, People, principal,
+                            _original!, _operations, _primaryIndex, acknowledged, acknowledgedDuplicates, _life.Token,
+                            _documentCalculation);
                         var index = set.Ids.Count > 0 ? Math.Min(_primaryIndex, set.Ids.Count - 1) : 0;
                         result = new TransactionWriteResult
                         {
@@ -730,7 +1111,8 @@ public partial class FinOp
                     else if (_entry.IsNew && _operations.Count > 1)
                     {
                         var set = await TransactionWriteCoordinator.CreateSetAsync(Documents, Users, People, principal,
-                            _operations, acknowledged, acknowledgedDocuments, _life.Token);
+                            _operations, acknowledged, acknowledgedDuplicates, _life.Token,
+                            preserveDocumentCalculation: _documentCalculation);
                         var index = set.Ids.Count > 0 ? Math.Min(_primaryIndex, set.Ids.Count - 1) : 0;
                         result = new TransactionWriteResult
                         {
@@ -741,13 +1123,18 @@ public partial class FinOp
                     }
                     else
                         result = await TransactionWriteCoordinator.SaveAsync(Documents, Users, People, principal,
-                            original, target, acknowledged, _life.Token);
+                            original, target, acknowledged, _life.Token, acknowledgedDuplicates, _documentCalculation);
                 }
                 catch (TransactionDuplicateConfirmationRequiredException duplicate)
                 {
                     if (edit != _edit || input != _inputRevision || !await ConfirmDuplicateChoice()) return;
-                    acknowledgedDocuments.UnionWith(duplicate.DocumentIds);
-                    foreach (var id in acknowledgedDocuments) _duplicateConsent = (id, edit);
+                    acknowledgedDuplicates.UnionWith(duplicate.RowTokens);
+                    foreach (var row in duplicate.Rows)
+                    {
+                        _duplicateConsent = (row.Key, edit);
+                        _duplicateRowTokens[row.Key] = TransactionDuplicateConfirmationRequiredException.CompositionToken(
+                            row.Key, row.Value);
+                    }
                     continue;
                 }
                 catch (TransactionConfirmationRequiredException confirmation)
@@ -798,11 +1185,13 @@ public partial class FinOp
                 _rawPending = lateInput;
                 _errors = [];
                 _duplicateConsent = null;
+            _duplicateRowTokens.Clear();
                 _operations = [];
                 _correctionOriginals = [];
                 _sourceStamps = new Dictionary<int, DateTime>();
                 _primaryIndex = 0;
                 _operationsStale = false;
+                _documentCalculation = false;
                 _edit++;
                 if (creating) Nav.NavigateTo(Nav.GetUriWithQueryParameters("finop.aspx", AddressParameters(result.Id)), replace: true);
                 if (!await AcceptSavedDraft(lateInput)) return;
@@ -824,7 +1213,7 @@ public partial class FinOp
             _error = ex.Ids.Count > 0 ? $"{ex.Message} Коды для сверки: {string.Join(", ", ex.Ids)}." : ex.Message;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException) { _error = ex.Message; }
-        catch (SqlException) { _error = "Запись не подтверждена. Введённые значения сохранены; подробности доступны в ошибке БД."; }
+        catch (SqlException) { }
         catch (Exception ex) when (ex is InvalidOperationException or JSException) { _error = ex.Message; }
         finally { _busy = false; }
     }
@@ -854,7 +1243,7 @@ public partial class FinOp
 
     private async Task Delete()
     {
-        if (_entry.IsNew || !_access!.CanDelete || !_access.CanWriteGroup(_original?.GroupId) || _busy || Modified || _unknown || _original is null) return;
+        if (_entry.IsNew || !CanDeleteCurrent || _busy || Modified || _unknown || _original is null) return;
         var edit = _edit;
         var input = _inputRevision;
         var dialog = await Dialogs.ShowExAsync<ConfirmDialog>("Удаление операции", new DialogParameters
@@ -893,7 +1282,7 @@ public partial class FinOp
             if (!_done && !_life.IsCancellationRequested) { _unknown = true; _error = ex.Message; }
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or FormatException) { _error = ex.Message; }
-        catch (SqlException) { _error = "Удаление не подтверждено. Подробности доступны в ошибке БД."; }
+        catch (SqlException) { }
         finally { _busy = false; }
     }
 
@@ -950,7 +1339,7 @@ public partial class FinOp
         try
         {
             var delivered = await JS.InvokeAsync<bool?>("transactionsEditor.refreshParent", _life.Token, parent);
-            if (delivered == false)
+            if (delivered != true)
             {
                 _error = "Запись подтверждена, но родительский список не обновлён. Повторите только передачу.";
                 return;
@@ -974,21 +1363,43 @@ public partial class FinOp
         await DeliverPendingResultAsync();
     }
 
+    private async Task<bool> ConfirmDeliveryAbandonAsync(string confirmText)
+    {
+        var dialog = await Dialogs.ShowExAsync<ConfirmDialog>("Переход из финансовой операции", new DialogParameters
+        {
+            [nameof(ConfirmDialog.Title)] = "Передача результата не подтверждена",
+            [nameof(ConfirmDialog.Message)] = "Запись сохранена, но результат или обновление родительского списка не подтверждены. Можно остаться и повторить передачу либо уйти без неё. Повторная финансовая запись не выполняется.",
+            [nameof(ConfirmDialog.ConfirmText)] = confirmText,
+            [nameof(ConfirmDialog.CancelText)] = "Остаться"
+        }, new DialogOptionsEx { DragMode = MudDialogDragMode.Simple, BackdropClick = false });
+        return await dialog.Result is { Canceled: false, Data: true } && !_life.IsCancellationRequested;
+    }
+
     private async Task Close()
     {
         if (_done || _closing) return;
         _closing = true;
+        var abandonDelivery = false;
         try
         {
             if (_pendingResultId.HasValue || _pendingParentRefresh is not null)
             {
                 await DeliverPendingResultAsync();
-                if (_pendingResultId.HasValue || _pendingParentRefresh is not null) return;
+                if (_pendingResultId.HasValue || _pendingParentRefresh is not null)
+                {
+                    if (!await ConfirmDeliveryAbandonAsync("Закрыть без передачи")) return;
+                    abandonDelivery = true;
+                }
             }
             await CloseDraft();
             if (_draftCleanupPending) return;
             _done = true;
             await JS.InvokeVoidAsync("transactionsEditor.close", _life.Token, "search.aspx");
+            if (abandonDelivery)
+            {
+                _pendingResultId = null;
+                _pendingParentRefresh = null;
+            }
             _pendingReturn = false;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
@@ -998,6 +1409,68 @@ public partial class FinOp
             _error = "Результат уже определён. Повторите только возврат в поиск; финансовая команда повторно не отправляется.";
         }
         finally { _closing = false; }
+    }
+
+    private async Task BeforeNavigationAsync(LocationChangingContext context)
+    {
+        if (_done) return;
+        if (_busy || _navigationPending)
+        {
+            context.PreventNavigation();
+            return;
+        }
+        _navigationPending = true;
+        var abandonDelivery = false;
+        try
+        {
+            if (_pendingResultId.HasValue || _pendingParentRefresh is not null)
+            {
+                await DeliverPendingResultAsync();
+                if (_pendingResultId.HasValue || _pendingParentRefresh is not null)
+                {
+                    if (!await ConfirmDeliveryAbandonAsync("Перейти без передачи"))
+                    {
+                        context.PreventNavigation();
+                        return;
+                    }
+                    abandonDelivery = true;
+                }
+            }
+            var state = await ReadStateCore(abandonDelivery);
+            if (state is null)
+            {
+                context.PreventNavigation();
+                return;
+            }
+            if (state.Modified)
+            {
+                var dialog = await Dialogs.ShowExAsync<ConfirmDialog>("Переход из финансовой операции", new DialogParameters
+                {
+                    [nameof(ConfirmDialog.Title)] = "Несохранённые изменения",
+                    [nameof(ConfirmDialog.Message)] = "Перейти без сохранения изменений финансовой операции?",
+                    [nameof(ConfirmDialog.ConfirmText)] = "Перейти",
+                    [nameof(ConfirmDialog.CancelText)] = "Остаться"
+                }, new DialogOptionsEx { DragMode = MudDialogDragMode.Simple, BackdropClick = false });
+                if (await dialog.Result is not { Canceled: false, Data: true } || _life.IsCancellationRequested)
+                {
+                    context.PreventNavigation();
+                    return;
+                }
+            }
+            await CloseDraft();
+            if (_draftCleanupPending)
+            {
+                context.PreventNavigation();
+                return;
+            }
+            if (abandonDelivery)
+            {
+                _pendingResultId = null;
+                _pendingParentRefresh = null;
+            }
+            _allowConfirmedNavigation = true;
+        }
+        finally { _navigationPending = false; }
     }
 
     /// <inheritdoc />

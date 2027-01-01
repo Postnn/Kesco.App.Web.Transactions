@@ -21,7 +21,7 @@ public partial class Search
                 Snackbar.Add("Нет данных для выгрузки", Severity.Warning);
                 return;
             }
-            var bytes = ClayGridExcelGenerator.ExportToExcel(request.Title, request.VisibleColumns, rows,
+            var bytes = ClayGridExcelGenerator.ExportToExcel(request.Title, ExportColumns(request.VisibleColumns, rows), rows,
                 new TransactionCellReader(), _query.ExpandedGroups, request.FilterDescription,
                 request.GroupDescription, request.Theme);
             var fileName = $"{ClayGridExportFileName.Sanitize(request.Title)}_{DateTime.Now:yyyyMMdd_HHmmss}.xlsx";
@@ -51,8 +51,31 @@ public partial class Search
         ExcelExportMode mode, IReadOnlyList<int> selectedIds, string? filterDescription, string? groupDescription)
     {
         var rows = await ExportRowsAsync(mode, selectedIds);
-        return ClayGridPrintHtmlGenerator.Build(title, columns, rows, new TransactionCellReader(),
+        return ClayGridPrintHtmlGenerator.Build(title, ExportColumns(columns, rows, forPrint: true), rows,
+            new TransactionCellReader(print: true),
             filterDescription, groupDescription);
+    }
+
+    private static IReadOnlyList<ClayColumnMeta> ExportColumns(IReadOnlyList<ClayColumnMeta> columns,
+        IReadOnlyList<IClayGridRow> rows, bool forPrint = false)
+    {
+        var units = rows.OfType<DetailRow<TransactionSearchRow>>().Select(x => x.Item.Unit)
+            .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).ToArray();
+        var unit = units.Length == 1 ? units[0] : null;
+        var result = columns.Select(column => column.ColumnId != 6 || unit is null ? column : new ClayColumnMeta
+        {
+            ColumnId = column.ColumnId, SqlName = column.SqlName, DisplayName = $"{column.DisplayName} ({unit})",
+            SortName = column.SortName, Groupable = column.Groupable, Filterable = column.Filterable,
+            AllowValueFilter = column.AllowValueFilter, BoolTrueLabel = column.BoolTrueLabel,
+            BoolFalseLabel = column.BoolFalseLabel, Type = column.Type
+        }).ToList();
+        if (!forPrint && units.Length > 1 && result.FindIndex(x => x.ColumnId == 6) is var amountIndex && amountIndex >= 0)
+            result.Insert(amountIndex + 1, new ClayColumnMeta
+            {
+                ColumnId = 100, SqlName = "CurrencyUnit", DisplayName = "Валюта",
+                SortName = "CurrencyUnit", Type = result[amountIndex].Type
+            });
+        return result;
     }
 
     private async Task<IReadOnlyList<IClayGridRow>> ExportRowsAsync(ExcelExportMode mode,
@@ -60,6 +83,8 @@ public partial class Search
     {
         if (CurrentUser is null || mode == ExcelExportMode.Selected && selectedIds.Count == 0) return [];
         var current = await FreshUserAsync(_life.Token);
+        var access = await TransactionAccess.ReadAsync(Documents, current, _life.Token);
+        if (!access.CanBrowse) throw new UnauthorizedAccessException("Чтение финансовых операций отозвано.");
         var root = DomainFilter(_query.CompositeFilter);
         await TransactionProjectGuard.ValidateAsync(Documents, People, Users, current, root, _life.Token);
         CurrentUser = current;

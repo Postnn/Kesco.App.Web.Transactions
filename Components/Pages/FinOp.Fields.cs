@@ -45,6 +45,12 @@ public partial class FinOp
     private readonly ClaySelectOptions _projectAfterOptions = Select("Бизнес-проект", key: "ProjectAfter");
     private readonly ClayToolbarButtonOptions _swap = new()
         { Text = "Поменять стороны", Icon = Icons.Material.Filled.SwapHoriz, Title = "Поменять стороны" };
+    private readonly ClayToolbarButtonOptions _menuSearch = new()
+        { Text = "Поиск фин. операции", Icon = Icons.Material.Filled.Search, Title = "Поиск фин. операции" };
+    private readonly ClayToolbarButtonOptions _menuCreate = new()
+        { Text = "Создать фин. операцию", Icon = Icons.Material.Filled.Add, Title = "Создать фин. операцию" };
+    private readonly ClayToolbarButtonOptions _menuExtraction = new()
+        { Text = "Выписка...", Icon = Icons.Material.Filled.Assessment, Title = "Выписка..." };
     private readonly ClayToolbarButtonOptions _delete = new()
         { Text = "Удалить", Icon = Icons.Material.Filled.Delete, Color = Color.Error, Title = "Удалить операцию" };
     private readonly ClayToolbarButtonOptions _retryReturn = new()
@@ -52,6 +58,7 @@ public partial class FinOp
     private readonly ClayToolbarButtonOptions _retryDelivery = new()
         { Text = "Повторить передачу результата", Icon = Icons.Material.Filled.Refresh, Title = "Повторить только передачу подтверждённого результата" };
     private readonly Dictionary<string, string> _selectedText = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _documentCreateUrls = new(StringComparer.Ordinal);
 
     private TransactionTypeInfo[] _types = [];
     private TransactionTypeInfo[] _concreteTypes = [];
@@ -61,7 +68,13 @@ public partial class FinOp
     private TransactionStoreSelectDataSource? _storeBeforeSource, _storeAfterSource;
     private ProjectSelectDataSource? _projectBeforeSource, _projectAfterSource;
     private ResourceSelectDataSource? _resourceSource;
-    private int? _keeperBefore, _keeperAfter;
+    private int? _keeperBefore, _keeperAfter, _contractTypeId;
+    private readonly ClayRadioGroupOptions _loanOptions = new();
+    private readonly ClayRadioOption<int?>[] _loanTypes =
+    [
+        new((int)ТипыТранзакций.Оплата_процентов, "Оплата процентов"),
+        new((int)ТипыТранзакций.Заём, "Получение/возврат займа")
+    ];
     private ElementReference _editorRoot;
     private long _inputRevision;
     private bool _rawPending, _recalculating;
@@ -70,14 +83,32 @@ public partial class FinOp
     private int _conversionVersion;
     private CancellationTokenSource? _conversion;
     private (int Id, long Edit)? _duplicateConsent;
+    private readonly Dictionary<int, string> _duplicateRowTokens = new();
     private IReadOnlyList<FinancialTransaction> _operations = [];
     private bool _operationsStale;
+    private bool _documentCalculation;
     private IReadOnlyList<FinancialTransaction> _correctionOriginals = [];
     private IReadOnlyDictionary<int, DateTime> _sourceStamps = new Dictionary<int, DateTime>();
     private int _primaryIndex;
 
-    private string Title => _entry.IsNew ? "Новая финансовая операция" : $"Финансовая операция №{_entry.Id}";
+    private bool CanSelectType(TransactionTypeInfo type)
+    {
+        if (_access is null || Session?.CurrentUser is not { } current) return false;
+        if (!_entry.IsNew)
+            return _original is not null && _access.CanWriteGroup(current, type.GroupId, _original, _model ?? _original);
+        return _model is { } row && (row.PersonBeforeId.HasValue || row.PersonAfterId.HasValue)
+            ? _access.CanWriteGroup(current, type.GroupId, null, row)
+            : _access.CanWriteGroup(type.GroupId);
+    }
+
+    private string Title => _model is null && _error is not null ? "Финансовая операция" :
+        _entry.IsNew ? "Новая финансовая операция" : $"Финансовая операция №{_entry.Id}";
+    private bool CanDeleteCurrent => _access?.CanDelete == true && Session.CurrentUser is { } current &&
+        _original is not null && _access.CanWriteGroup(current, _original.GroupId, _original, _original);
+
     private bool MoneySides => _model?.TypeId is 1 or 6 or 7;
+    private bool ShowLoanSwitch => _model?.ContractDocumentId is > 0 && _contractTypeId is
+        (int)ТипыДокументов.Договор_займа or (int)ТипыДокументов.Договор_кредита;
     private bool Modified => !_done && _model is not null && _original is not null &&
         TransactionWriteCoordinator.BusinessChanged(_original, _model);
 
@@ -106,6 +137,7 @@ public partial class FinOp
         _typeOptions.ReadOnly = _currencyOptions.ReadOnly = _dateOptions.ReadOnly = !Writable;
         _amountOptions.ReadOnly = _rubOptions.ReadOnly = _quantityOptions.ReadOnly = !Writable;
         _descriptionOptions.ReadOnly = !Writable;
+        _loanOptions.ReadOnly = !Writable;
         _personBeforeOptions.AlwaysShowAdvancedSearch = _personAfterOptions.AlwaysShowAdvancedSearch = true;
         _projectBeforeOptions.Disabled = _projectAfterOptions.Disabled = _access?.CanUseProjects != true;
     }
@@ -168,7 +200,12 @@ public partial class FinOp
         _selectedText[key] = text ?? "";
         QueueDraftSave();
     }
-    private void TrackInput() => _inputRevision++;
+    private void TrackInput()
+    {
+        _inputRevision++;
+        _rawPending = true;
+        _allowConfirmedNavigation = false;
+    }
 
     private Dictionary<string, string> ExpectedInput()
     {
@@ -181,7 +218,19 @@ public partial class FinOp
             ["Quantity"] = row.Quantity?.ToString("0.##########", CultureInfo.CurrentCulture) ?? "",
             ["Description"] = row.Description ?? ""
         };
-        foreach (var pair in _selectedText) result[pair.Key] = pair.Value;
+        var ids = new Dictionary<string, int?>
+        {
+            ["Basis"] = row.BasisDocumentId, ["Proof"] = row.ProofDocumentId,
+            ["Contract"] = row.ContractDocumentId, ["Annex"] = row.AnnexDocumentId,
+            ["Resource"] = row.ResourceId, ["PersonBefore"] = row.PersonBeforeId, ["PersonAfter"] = row.PersonAfterId,
+            ["KeeperBefore"] = _keeperBefore, ["KeeperAfter"] = _keeperAfter,
+            ["StoreBefore"] = row.StoreBeforeId, ["StoreAfter"] = row.StoreAfterId,
+            ["ProjectBefore"] = row.ProjectBeforeId, ["ProjectAfter"] = row.ProjectAfterId
+        };
+        foreach (var pair in ids)
+            result[pair.Key] = Text(pair.Key).Length > 0 ? Text(pair.Key) :
+                pair.Value is int id ? "#" + id.ToString(CultureInfo.InvariantCulture) : "";
+        foreach (var pair in _selectedText.Where(x => !ids.ContainsKey(x.Key))) result[pair.Key] = pair.Value;
         return result;
     }
 

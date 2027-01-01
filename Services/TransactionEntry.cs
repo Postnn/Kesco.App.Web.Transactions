@@ -1,4 +1,5 @@
 using System.Globalization;
+using Clayzor.Lib.Entities.Transactions;
 using Clayzor.Lib.Web.Controls.Services;
 
 namespace Kesco.App.Web.Transactions.Services;
@@ -89,11 +90,27 @@ public sealed record TransactionSearchEntry
     /// <summary>Режим toolBar/docView скрывает навигационные команды.</summary>
     public bool HideMenu { get; init; }
 
+    /// <summary>Несбрасываемые предметные условия корневого URL в канонических именах legacy.</summary>
+    public IReadOnlyDictionary<string, string?> FixedFilter { get; init; } =
+        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] FilterKeys =
+    [
+        "text", "date", "ChangeDate", "TransactionType", "summ", "TransactionValuta", "TransactionChange",
+        "TransactionStoreB", "TransactionStoreA", "TransactionPersonB", "TransactionPersonA", "TranBBank",
+        "TranABank", "TranBInDoc", "TranAInDoc", "TranKindBResident", "TranKindAResident", "TransactionSubDoc",
+        "TransactionDocument", "TransactionProjectB", "TransactionProjectA", "TransactionCPMode",
+        "sign1", "doc1", "nosz", "l1", "l2"
+    ];
+
     /// <summary>Применяет приоритет фиксированного URL, сохранённого и изменяемого значения.</summary>
     public static TransactionSearchEntry Parse(Uri address, int? storedType)
     {
-        var query = ClayPageQuery.Parse(address, "TransactionType", "_TransactionType", "clid", "toolBar", "docView");
+        var query = ClayPageQuery.Parse(address, FilterKeys.Concat(["_TransactionType", "clid", "toolBar", "docView"]).ToArray());
         var hideMenu = query.ContainsKey("toolBar") || query.ContainsKey("docView");
+        var fixedFilter = FilterKeys.Where(key => key != "TransactionType" && query.ContainsKey(key))
+            .ToDictionary(key => key, key => (string?)query[key].ToString(), StringComparer.OrdinalIgnoreCase);
+        _ = TransactionLegacyFilter.Parse(fixedFilter);
         var clid = query.TryGetValue("clid", out var rawClid)
             ? ParseType(rawClid.ToString(), "clid")
             : 0;
@@ -101,13 +118,15 @@ public sealed record TransactionSearchEntry
             throw new FormatException("Параметр «clid» должен быть неотрицательным.");
         if (query.TryGetValue("TransactionType", out var fixedValue))
         {
+            var fixedType = fixedValue.ToString();
             return new()
             {
                 Clid = clid,
-                TransactionType = ParseType(fixedValue.ToString(), "TransactionType"),
-                TypeActive = true,
+                TransactionType = fixedType.Length == 0 ? null : ParseType(fixedType, "TransactionType"),
+                TypeActive = fixedType.Length > 0,
                 TypeFixed = true,
-                HideMenu = hideMenu
+                HideMenu = hideMenu,
+                FixedFilter = fixedFilter
             };
         }
         int? requested = query.TryGetValue("_TransactionType", out var editable)
@@ -119,7 +138,8 @@ public sealed record TransactionSearchEntry
             TransactionType = storedType ?? requested,
             TypeActive = false,
             TypeFixed = false,
-            HideMenu = hideMenu
+            HideMenu = hideMenu,
+            FixedFilter = fixedFilter
         };
     }
 

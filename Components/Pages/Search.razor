@@ -15,6 +15,10 @@
 <ClaySearchPage Title="Финансовые операции">
     <Commands>
         <ClayToolbarButton Options="_find" OnClick="Find" Disabled="@(!_loaded || _loading)" />
+        @if (!_entry.TypeFixed && _entry.TransactionType.HasValue)
+        {
+            <ClayToolbarButton Options="_storedType" OnClick="ApplyStoredType" Disabled="@(!_loaded || _loading)" />
+        }
         @if (_access?.CanUseProjects == true)
         {
             <ClayMenu ButtonOptions="_conditions">
@@ -42,6 +46,10 @@
         @if (_entry.TypeFixed && _entry.TransactionType is int fixedType)
         {
             <MudText Class="clay-search-fixed" title="Фиксированный параметр URL нельзя изменить или сбросить">Тип: = «@fixedType»; фиксированный параметр URL.</MudText>
+        }
+        @if (_entry.FixedFilter.Count > 0)
+        {
+            <MudText Class="clay-search-fixed" title="Фиксированные параметры URL нельзя изменить или сбросить">Фиксированные условия URL: @string.Join("; ", _entry.FixedFilter.Select(x => $"{x.Key}={x.Value}"))</MudText>
         }
         @if (_issue is not null)
         {
@@ -94,7 +102,7 @@
                 <ClayColumnDef ColumnId="28" SqlName="ResidentAfter" DisplayName="Валютный контроль ПОСЛЕ" Filterable="true" />
             </ColumnDefs>
             <Columns>
-                @foreach (var id in _visibleColumns)
+                @foreach (var id in _visibleColumns.Where(AllowedColumn))
                 {
                     <ClayColumn @key="id" TEntity="IClayGridRow" ColumnId="id">
                         <CellTemplate>@if (context.Item is DetailRow<TransactionSearchRow> detail) { <TransactionCell Row="detail.Item" ColumnId="id" OnOpen="Open" /> }</CellTemplate>

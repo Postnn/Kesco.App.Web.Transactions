@@ -50,7 +50,12 @@ public static class TransactionGridQuery
 
     /// <summary>Проверяет и преобразует всё дерево без молчаливого удаления узлов.</summary>
     public static TransactionFilterNode? ToDomain(ClayFilterGroupNode? root,
-        IReadOnlyDictionary<int, TransactionFilterNode>? parameters = null) => root is null ? null : ConvertGroup(root, parameters);
+        IReadOnlyDictionary<int, TransactionFilterNode>? parameters = null)
+    {
+        if (root is null) return null;
+        var converted = ConvertGroup(root, parameters);
+        return converted.Nodes.Count == 0 ? null : converted;
+    }
 
     /// <summary>Удаляет условия собственной колонки из глубокой копии, сохраняя именованные узлы и группы.</summary>
     public static ClayFilterGroupNode? WithoutColumn(ClayFilterGroupNode? root, string column)
@@ -116,7 +121,8 @@ public static class TransactionGridQuery
     {
         if (!Enum.IsDefined(group.Logic)) throw new FormatException("Недопустимая связка фильтра.");
         return new(group.Logic == LogicalOperator.Or ? TransactionFilterLogic.Or : TransactionFilterLogic.And,
-            group.Nodes.Select(node => ConvertNode(node, parameters)).ToArray());
+            group.Nodes.Select(node => ConvertNode(node, parameters))
+                .Where(node => node is not TransactionFilterNode.Group nested || nested.Nodes.Count > 0).ToArray());
     }
 
     private static TransactionFilterNode ConvertNode(IClayFilterNode node,

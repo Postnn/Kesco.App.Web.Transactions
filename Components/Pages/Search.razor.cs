@@ -1,3 +1,4 @@
+using System.Globalization;
 using Clayzor.Lib.DALC;
 using Clayzor.Lib.Entities.Inventory;
 using Clayzor.Lib.Entities.Transactions;
@@ -21,6 +22,8 @@ public partial class Search
     private static readonly ClayToolbarButtonOptions _conditions = new() { Text = "Условия операций", Icon = Icons.Material.Filled.Tune };
     private static readonly ClayToolbarButtonOptions _swap = new() { Text = "Поменять стороны", Icon = Icons.Material.Filled.SwapHoriz };
     private static readonly ClayToolbarButtonOptions _columns = new() { Text = "Настройки колонок", Icon = Icons.Material.Filled.ViewColumn };
+    private static readonly ClayToolbarButtonOptions _storedType = new()
+        { Text = "Применить тип из профиля", Icon = Icons.Material.Filled.FilterAlt };
     private static readonly ClayToolbarButtonOptions _extraction = new() { Text = "Выписка", Icon = Icons.Material.Filled.Assessment };
     private readonly ClayGridOptions _gridOptions = new()
     {
@@ -67,7 +70,7 @@ public partial class Search
     private Employee? CurrentUser;
     private TransactionAccess? _access;
     private string? _issue;
-    private bool _loaded, _loading, _hasSearched;
+    private bool _loaded, _loading, _hasSearched, _lastReadSucceeded;
     private int _page = 1, _total, _gridKey, _operationCount, _groupCount;
     private long _revision;
     private ClayPeriod _operationPeriod = new(ClayPeriodKind.Day, DateTime.Today, DateTime.Today);
@@ -86,10 +89,13 @@ public partial class Search
     {
         _entry = TransactionSearchEntry.Parse(new Uri(Nav.Uri), null);
         _gridOptions.EmptyText = "Поиск ещё не выполнен.";
+        if (_entry.FixedFilter.TryGetValue("date", out var operationDate))
+            _operationPeriod = UrlPeriod(operationDate);
+        if (_entry.FixedFilter.TryGetValue("ChangeDate", out var changeDate))
+            _changePeriod = UrlPeriod(changeDate);
         var nodes = new List<IClayFilterNode>();
-        var today = DateTime.Today;
-        nodes.Add(new ColumnFilter { Column = "Date", ParamName = "tx-date-from", Operator = ColumnFilterOperator.GreaterThanOrEqual, Value = today });
-        nodes.Add(new ColumnFilter { Column = "Date", ParamName = "tx-date-to", Operator = ColumnFilterOperator.LessThan, Value = today.AddDays(1) });
+        if (PeriodLeaf("Date", _operationPeriod, "tx-date") is { } date) nodes.Add(date);
+        if (PeriodLeaf("ChangedAt", _changePeriod, "tx-change") is { } changed) nodes.Add(changed);
         _initialQuery = new()
         {
             CompositeFilter = new() { Logic = LogicalOperator.And, Nodes = nodes },
@@ -159,6 +165,9 @@ public partial class Search
     public async Task OnQueryChangedAsync(ClayDataQuery query)
     {
         if (!_loaded) return;
+        if (TypeSignature(query.CompositeFilter) != TypeSignature(_query.CompositeFilter))
+            CaptureTypePreference(query.CompositeFilter);
+        SynchronizePeriods(query);
         _hasSearched = true;
         await ReadAsync(query);
     }
@@ -191,12 +200,15 @@ public partial class Search
         _query.PageSize = snapshot.PageSize;
         _page = snapshot.PageNumber;
         _loading = true;
+        _lastReadSucceeded = false;
         _issue = null;
         _gridOptions.EmptyText = "Нет данных.";
         try
         {
             var current = await FreshUserAsync(ct);
             if (revision != _revision || ct.IsCancellationRequested) return;
+            _access = await TransactionAccess.ReadAsync(Documents, current, ct);
+            RestrictProjectColumns();
             var filter = DomainFilter(snapshot.CompositeFilter);
             await TransactionProjectGuard.ValidateAsync(Documents, People, Users, current, filter, ct);
             if (revision != _revision || ct.IsCancellationRequested) return;
@@ -218,6 +230,13 @@ public partial class Search
             {
                 var result = await TransactionSearchDirectory.ReadPageAsync(Documents, current, filter,
                     snapshot.SearchText, sort, snapshot.PageNumber, snapshot.PageSize, ct);
+                if (result.Rows.Count == 0 && result.Total > 0 && snapshot.PageNumber > 1)
+                {
+                    snapshot.PageNumber = Math.Max(1, (result.Total + snapshot.PageSize - 1) / snapshot.PageSize);
+                    _query.PageNumber = _page = snapshot.PageNumber;
+                    result = await TransactionSearchDirectory.ReadPageAsync(Documents, current, filter,
+                        snapshot.SearchText, sort, snapshot.PageNumber, snapshot.PageSize, ct);
+                }
                 if (revision != _revision || ct.IsCancellationRequested) return;
                 _rows = result.Rows;
                 _groupTree = [];
@@ -230,18 +249,14 @@ public partial class Search
             _query.TotalCount = _total;
             _stale = false;
             await SavePreferencesAsync(ct);
+            _lastReadSucceeded = true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception) when (revision != _revision || ct.IsCancellationRequested) { }
-        catch (SqlException) when (revision == _revision) { }
+        catch (SqlException) when (revision == _revision) { ClearReadResults(); }
         catch (Exception ex) when (revision == _revision && ex is FormatException or UnauthorizedAccessException)
         {
-            _rows = [];
-            _gridRows = [];
-            _totals = [];
-            _total = 0;
-            _operationCount = 0;
-            _groupCount = 0;
+            ClearReadResults();
             _issue = ex.Message;
         }
         finally
@@ -252,6 +267,18 @@ public partial class Search
                 await InvokeAsync(StateHasChanged);
             }
         }
+    }
+
+    private void ClearReadResults()
+    {
+        _rows = [];
+        _gridRows = [];
+        _groupTree = [];
+        _totals = [];
+        _total = 0;
+        _operationCount = 0;
+        _groupCount = 0;
+        _query.TotalCount = 0;
     }
 
     /// <inheritdoc />
@@ -282,6 +309,70 @@ public partial class Search
         CompositeFilter = (ClayFilterGroupNode?)query.CompositeFilter?.Clone()
     };
 
+    private void SynchronizePeriods(ClayDataQuery query)
+    {
+        if (query.CompositeFilter is null || query.CompositeFilter.Nodes.Count == 0)
+        {
+            var root = new ClayFilterGroupNode { Logic = LogicalOperator.And };
+            if (PeriodLeaf("Date", _operationPeriod, "tx-date") is { } date) root.Nodes.Add(date);
+            if (PeriodLeaf("ChangedAt", _changePeriod, "tx-change") is { } changed) root.Nodes.Add(changed);
+            query.CompositeFilter = root;
+            _query.CompositeFilter = (ClayFilterGroupNode)root.Clone();
+            RecreateGrid();
+            return;
+        }
+        SynchronizePeriod(query.CompositeFilter, "Date", "date", ref _operationPeriod);
+        SynchronizePeriod(query.CompositeFilter, "ChangedAt", "ChangeDate", ref _changePeriod);
+    }
+
+    private static bool ContainsColumn(ClayFilterGroupNode root, string field) =>
+        root.Nodes.OfType<ColumnFilter>().Any(x => string.Equals(x.Column, field, StringComparison.OrdinalIgnoreCase)) ||
+        root.Nodes.OfType<ClayFilterGroupNode>().Any(x => ContainsColumn(x, field));
+
+    private void SynchronizePeriod(ClayFilterGroupNode root, string field, string key, ref ClayPeriod target)
+    {
+        if (_entry.FixedFilter.ContainsKey(key)) return;
+        if (!ContainsColumn(root, field))
+        {
+            target = new(ClayPeriodKind.Custom, null, null);
+            return;
+        }
+        if (CountColumns(root, field) != 1)
+        {
+            target = new(ClayPeriodKind.Custom, null, null);
+            return;
+        }
+        var leaf = FindColumn(root, field);
+        if (leaf?.Value is not DateTime || leaf.Operator == ColumnFilterOperator.GreaterThan ||
+            leaf.HasSecondClause && leaf.SecondOperator is not (ColumnFilterOperator.LessThan or ColumnFilterOperator.LessThanOrEqual))
+        {
+            target = new(ClayPeriodKind.Custom, null, null);
+            return;
+        }
+        DateTime? from = leaf.Operator switch
+        {
+            ColumnFilterOperator.Equals or ColumnFilterOperator.GreaterThanOrEqual => ((DateTime)leaf.Value).Date,
+            _ => null
+        };
+        DateTime? to = leaf.Operator == ColumnFilterOperator.Equals ? ((DateTime)leaf.Value).Date : null;
+        if (leaf.HasSecondClause && leaf.SecondValue is DateTime second)
+        {
+            if (leaf.SecondOperator == ColumnFilterOperator.LessThan) to = second.Date.AddDays(-1);
+            else if (leaf.SecondOperator == ColumnFilterOperator.LessThanOrEqual) to = second.Date;
+        }
+        else if (leaf.Operator == ColumnFilterOperator.LessThan) to = ((DateTime)leaf.Value).Date.AddDays(-1);
+        else if (leaf.Operator == ColumnFilterOperator.LessThanOrEqual) to = ((DateTime)leaf.Value).Date;
+        target = new(from.HasValue && to == from ? ClayPeriodKind.Day : ClayPeriodKind.Custom, from, to);
+    }
+
+    private static ColumnFilter? FindColumn(ClayFilterGroupNode root, string field) =>
+        root.Nodes.OfType<ColumnFilter>().FirstOrDefault(x => string.Equals(x.Column, field, StringComparison.OrdinalIgnoreCase)) ??
+        root.Nodes.OfType<ClayFilterGroupNode>().Select(x => FindColumn(x, field)).FirstOrDefault(x => x is not null);
+
+    private static int CountColumns(ClayFilterGroupNode root, string field) =>
+        root.Nodes.OfType<ColumnFilter>().Count(x => string.Equals(x.Column, field, StringComparison.OrdinalIgnoreCase)) +
+        root.Nodes.OfType<ClayFilterGroupNode>().Sum(x => CountColumns(x, field));
+
     private void RecreateGrid()
     {
         _initialQuery = Snapshot(_query);
@@ -292,6 +383,11 @@ public partial class Search
 
     private async Task ChangeOperationPeriod(ClayPeriod value)
     {
+        if (_entry.FixedFilter.ContainsKey("date"))
+        {
+            _issue = "Дата операции зафиксирована параметром URL и не может быть изменена.";
+            return;
+        }
         _operationPeriod = value;
         if (!UpdatePeriod("Date", value, "tx-date")) return;
         _page = 1;
@@ -302,8 +398,40 @@ public partial class Search
 
     private void ChangeModifiedPeriod(ClayPeriod value)
     {
+        if (_entry.FixedFilter.ContainsKey("ChangeDate"))
+        {
+            _issue = "Дата изменения зафиксирована параметром URL и не может быть изменена.";
+            return;
+        }
         _changePeriod = value;
         UpdatePeriod("ChangedAt", value, "tx-change");
+    }
+
+    private static ClayPeriod UrlPeriod(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return new(ClayPeriodKind.Custom, null, null);
+        var parts = raw.Split(';');
+        DateTime? Parse(string? value) => string.IsNullOrEmpty(value) ? null :
+            DateTime.TryParseExact(value, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                ? day : throw new FormatException("Неверная дата в параметре поиска.");
+        return new(ClayPeriodKind.Custom, Parse(parts[0]), Parse(parts.Length > 1 ? parts[1] : null));
+    }
+
+    private static ColumnFilter? PeriodLeaf(string field, ClayPeriod value, string owner)
+    {
+        if (!value.From.HasValue && !value.To.HasValue) return null;
+        var leaf = new ColumnFilter
+        {
+            Column = field, ParamName = owner + "-range",
+            Operator = value.From.HasValue ? ColumnFilterOperator.GreaterThanOrEqual : ColumnFilterOperator.LessThan,
+            Value = value.From?.Date ?? value.To!.Value.Date.AddDays(1)
+        };
+        if (value.From.HasValue && value.To.HasValue)
+        {
+            leaf.SecondOperator = ColumnFilterOperator.LessThan;
+            leaf.SecondValue = value.To.Value.Date.AddDays(1);
+        }
+        return leaf;
     }
 
     private bool UpdatePeriod(string field, ClayPeriod value, string owner)
@@ -319,22 +447,11 @@ public partial class Search
             return false;
         }
         var current = (ClayFilterGroupNode?)_query.CompositeFilter?.Clone() ?? new();
-        RemoveOwned(current, owner);
+        RemoveOwned(current, owner, field);
         if (current.Logic == LogicalOperator.Or && current.Nodes.Count > 0)
             current = new() { Logic = LogicalOperator.And, Nodes = [current] };
         current.Logic = LogicalOperator.And;
-        if (value.From.HasValue)
-            current.Nodes.Add(new ColumnFilter
-            {
-                Column = field, ParamName = owner + "-from",
-                Operator = ColumnFilterOperator.GreaterThanOrEqual, Value = value.From.Value.Date
-            });
-        if (value.To.HasValue)
-            current.Nodes.Add(new ColumnFilter
-            {
-                Column = field, ParamName = owner + "-to", Operator = ColumnFilterOperator.LessThan,
-                Value = value.To.Value.Date.AddDays(1)
-            });
+        if (PeriodLeaf(field, value, owner) is { } period) current.Nodes.Add(period);
         _query.CompositeFilter = current;
         _initialQuery.CompositeFilter = (ClayFilterGroupNode?)current.Clone();
         _gridOptions.InitialSearchText = _query.SearchText;
@@ -344,11 +461,13 @@ public partial class Search
         return true;
     }
 
-    private static void RemoveOwned(ClayFilterGroupNode group, string owner)
+    private static void RemoveOwned(ClayFilterGroupNode group, string owner, string field)
     {
         group.Nodes.RemoveAll(node => node is ColumnFilter leaf &&
-            leaf.ParamName.StartsWith(owner + "-", StringComparison.Ordinal));
-        foreach (var nested in group.Nodes.OfType<ClayFilterGroupNode>()) RemoveOwned(nested, owner);
+            (leaf.ParamName.StartsWith(owner + "-", StringComparison.Ordinal) ||
+             string.Equals(leaf.Column, field, StringComparison.OrdinalIgnoreCase)));
+        foreach (var nested in group.Nodes.OfType<ClayFilterGroupNode>()) RemoveOwned(nested, owner, field);
+        group.Nodes.RemoveAll(node => node is ClayFilterGroupNode nested && nested.Nodes.Count == 0);
     }
 
     private async Task EditCondition(int? slot)
@@ -400,15 +519,82 @@ public partial class Search
         return false;
     }
 
+    private async Task ApplyStoredType()
+    {
+        if (_entry.TypeFixed || _entry.TransactionType is not int type || _loading) return;
+        var root = (ClayFilterGroupNode?)_query.CompositeFilter?.Clone() ?? new();
+        RemoveTypeLeaves(root);
+        if (root.Logic == LogicalOperator.Or && root.Nodes.Count > 0)
+            root = new() { Logic = LogicalOperator.And, Nodes = [root] };
+        var group = type is -1 or -2 or -3;
+        root.Nodes.Add(new ColumnFilter
+        {
+            Column = group ? "GroupId" : "TypeId", Operator = ColumnFilterOperator.Equals,
+            Value = group ? -type : type, ParamName = "tx-type-profile"
+        });
+        _query.CompositeFilter = root;
+        CaptureTypePreference(root);
+        RecreateGrid();
+        _hasSearched = true;
+        await ReadAsync(_query);
+    }
+
+    private static string TypeSignature(ClayFilterGroupNode? root)
+    {
+        var values = new List<string>();
+        Read(root);
+        return string.Join("|", values);
+
+        void Read(ClayFilterGroupNode? group)
+        {
+            if (group is null) return;
+            values.AddRange(group.Nodes.OfType<ColumnFilter>()
+                .Where(x => x.Column is "TypeId" or "GroupId")
+                .Select(x => $"{x.Column}:{x.Operator}:{x.Value}"));
+            foreach (var nested in group.Nodes.OfType<ClayFilterGroupNode>()) Read(nested);
+        }
+    }
+
+    private void CaptureTypePreference(ClayFilterGroupNode? root)
+    {
+        if (_entry.TypeFixed) return;
+        var leaves = new List<ColumnFilter>();
+        Read(root);
+        if (leaves.Count == 0) _entry = _entry with { TransactionType = null };
+        else if (leaves.Count == 1 && leaves[0].Value is int value && leaves[0].Operator == ColumnFilterOperator.Equals)
+            _entry = _entry with { TransactionType = leaves[0].Column == "GroupId" ? -value : value };
+
+        void Read(ClayFilterGroupNode? group)
+        {
+            if (group is null) return;
+            leaves.AddRange(group.Nodes.OfType<ColumnFilter>().Where(x => x.Column is "TypeId" or "GroupId"));
+            foreach (var nested in group.Nodes.OfType<ClayFilterGroupNode>()) Read(nested);
+        }
+    }
+
+    private static void RemoveTypeLeaves(ClayFilterGroupNode root)
+    {
+        root.Nodes.RemoveAll(x => x is ColumnFilter leaf && leaf.Column is "TypeId" or "GroupId");
+        foreach (var nested in root.Nodes.OfType<ClayFilterGroupNode>()) RemoveTypeLeaves(nested);
+        root.Nodes.RemoveAll(x => x is ClayFilterGroupNode nested && nested.Nodes.Count == 0);
+    }
+
     private TransactionFilterNode? DomainFilter(ClayFilterGroupNode? root)
     {
         var user = TransactionGridQuery.ToDomain(root, ParameterNodes());
-        if (!_entry.TypeActive || _entry.TransactionType is not int type) return user;
-        var group = type is -1 or -2 or -3;
-        var fixedType = new TransactionFilterNode.Leaf(new(
-            group ? TransactionFilterField.GroupId : TransactionFilterField.TypeId,
-            TransactionFilterOperator.Equals, group ? -type : type));
-        return user is null ? fixedType : new TransactionFilterNode.Group(TransactionFilterLogic.And, [fixedType, user]);
+        var fixedUrl = TransactionLegacyFilter.Parse(_entry.FixedFilter);
+        var nodes = new List<TransactionFilterNode>();
+        if (_entry.TypeActive && _entry.TransactionType is int type)
+        {
+            var group = type is -1 or -2 or -3;
+            nodes.Add(new TransactionFilterNode.Leaf(new(
+                group ? TransactionFilterField.GroupId : TransactionFilterField.TypeId,
+                TransactionFilterOperator.Equals, group ? -type : type)));
+        }
+        if (fixedUrl is not null) nodes.Add(fixedUrl);
+        if (user is not null) nodes.Add(user);
+        return nodes.Count == 0 ? null : nodes.Count == 1 ? nodes[0] :
+            new TransactionFilterNode.Group(TransactionFilterLogic.And, nodes);
     }
 
     private IReadOnlyDictionary<int, TransactionFilterNode> ParameterNodes() => _parameterEdits.ToDictionary(
@@ -473,7 +659,7 @@ public partial class Search
         {
             if (_hasSearched) await ReadAsync(_query);
         });
-        return !_life.IsCancellationRequested;
+        return !_life.IsCancellationRequested && (!_hasSearched || _lastReadSucceeded);
     }
 
     private async Task Open(int id)

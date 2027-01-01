@@ -28,10 +28,17 @@ public sealed record TransactionConditionEdit
     {
         TransactionSpecialKind.Project => $"Проект {(After ? "ПОСЛЕ" : "ДО")}: {ProjectLabel} — {Describe(Project)}",
         TransactionSpecialKind.DifferentProjects => "Проекты ДО и ПОСЛЕ различаются",
-        TransactionSpecialKind.CrossProjects => $"CPMode: ДО ← {OtherProjectLabel} ({Describe(OtherProject)}); ПОСЛЕ ← {ProjectLabel} ({Describe(Project)})",
+        TransactionSpecialKind.CrossProjects =>
+            $"CPMode: ДО ← A «{ProjectLabel}»: {Describe(Project?.Invert())}; ПОСЛЕ ← B «{OtherProjectLabel}»: {Describe(OtherProject?.Invert())}",
         _ => "Условие операции"
     };
 
-    private static string Describe(TransactionProjectSpec? project) => project is null ? "не задан" :
-        $"{(project.Negate ? "не " : "")}{(project.IncludeChildren ? "в поддереве" : "равен")} {project.Id?.ToString() ?? "пусто"}";
+    private static string Describe(TransactionProjectSpec? project)
+    {
+        if (project is null) return "не задан";
+        if (project.Id is not int id) return project.Negate ? "непустой проект (IS NOT NULL)" : "пустой проект (IS NULL)";
+        if (project.IncludeChildren)
+            return project.Negate ? $"вне поддерева {id}; пустой проект исключён" : $"в поддереве {id}, включая сам узел";
+        return project.Negate ? $"не равен {id}; пустой проект исключён" : $"равен {id}";
+    }
 }

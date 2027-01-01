@@ -1,6 +1,7 @@
 @inherits LayoutComponentBase
 @using Clayzor.Lib.Web.Controls.Themes
 @using Clayzor.Lib.Web.Controls.Components.Form
+@inject NavigationManager Nav
 
 <ClayThemeHost />
 <MudPopoverProvider />
@@ -17,5 +18,23 @@
 </MudLayout>
 
 @code {
-    private static RenderFragment EntityFormActions => @<ClayFormActions Form="@(new ClayFormHelp("Transactions/search.aspx"))" />;
+    private ClayFormHelp? CurrentHelp
+    {
+        get
+        {
+            var relative = Nav.ToBaseRelativePath(Nav.Uri).Split(['?', '#'])[0].Trim('/');
+            if (relative.Length == 0 || relative.Equals("Search", StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("search.aspx", StringComparison.OrdinalIgnoreCase))
+                return new("Transactions/search.aspx");
+            if (relative.Equals("FinOp", StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("finop.aspx", StringComparison.OrdinalIgnoreCase))
+                return new("Transactions/finop.aspx");
+            if (relative.Equals("Extraction", StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("extraction.aspx", StringComparison.OrdinalIgnoreCase))
+                return new("Transactions/extraction.aspx");
+            return null;
+        }
+    }
+
+    private RenderFragment EntityFormActions => @<ClayFormActions Form="@CurrentHelp" />;
 }
