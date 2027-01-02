@@ -63,6 +63,7 @@
         {
             <MudText Class="clay-search-summary" title="@TotalsText">Найдено: @_operationCount. @(_groupCount > 0 ? $"Групп: @_groupCount." : "") @TotalsText @(_stale ? "Показан прежний результат. Нажмите «Найти»." : "")</MudText>
         }
+        <div @ref="_columnDropRoot">
         <ClayGrid @key="_gridKey" TEntity="IClayGridRow" @ref="_grid" Options="_gridOptions" InitialQuery="_initialQuery"
                   DataLoader="this" Items="_gridRows" Loading="_loading" TotalCount="_total" PageNumber="_page"
                   OnGroupToggle="ToggleGroupAsync"
@@ -110,6 +111,7 @@
                 }
             </Columns>
         </ClayGrid>
+        </div>
         </ClayEditorFocusScope>
     </ChildContent>
 </ClaySearchPage>

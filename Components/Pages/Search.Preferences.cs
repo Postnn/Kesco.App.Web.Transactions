@@ -19,6 +19,8 @@ public partial class Search
         [11] = "Номер документа подтверждения", [12] = "СкладДО", [13] = "СкладПосле"
     };
     private IReadOnlyDictionary<string, string> _savedPreferences = new Dictionary<string, string>();
+    private readonly HashSet<string> _loadedPreferenceKeys = new(StringComparer.OrdinalIgnoreCase);
+    private bool? _preferencesLoaded;
 
     private bool AllowedColumn(int id) => _access?.CanUseProjects == true || id is not (4 or 5 or 10);
 
@@ -30,8 +32,9 @@ public partial class Search
 
     private async Task LoadPreferencesAsync(CancellationToken cancellationToken)
     {
+        _preferencesLoaded = false;
+        _loadedPreferenceKeys.Clear();
         var values = await TransactionPreferenceStore.LoadAsync(Users, _entry.Clid, cancellationToken);
-        _savedPreferences = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
         int? storedType = values.TryGetValue("TransactionType", out var typeText) && typeText.Length > 0
             ? int.Parse(typeText, CultureInfo.InvariantCulture)
             : null;
@@ -60,11 +63,23 @@ public partial class Search
         _query.SortColumns = [.. _initialQuery.SortColumns];
         _query.GroupColumns = [.. _initialQuery.GroupColumns];
         RecreateGrid();
+        _savedPreferences = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
+        foreach (var key in values.Keys) _loadedPreferenceKeys.Add(key);
+        _preferencesLoaded = true;
+    }
+
+    private async Task RefreshPreferenceKeysAsync(CancellationToken cancellationToken)
+    {
+        var values = await TransactionPreferenceStore.LoadAsync(Users, _entry.Clid, cancellationToken);
+        _savedPreferences = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
+        _loadedPreferenceKeys.Clear();
+        foreach (var key in values.Keys) _loadedPreferenceKeys.Add(key);
     }
 
     private async Task EditColumns()
     {
         if (_loading || CurrentUser is null) return;
+        if (_preferencesLoaded == false) await LoadPreferencesAsync(_life.Token);
         CaptureColumnOrder();
         RestrictProjectColumns();
         var items = _columnProfile.Select(id => new ColumnSettingsItem
@@ -110,17 +125,34 @@ public partial class Search
 
     private async Task SavePreferencesAsync(CancellationToken cancellationToken)
     {
-        if (CurrentUser is null) return;
-        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        if (CurrentUser is null || _preferencesLoaded == false) return;
+        Dictionary<string, string> Desired()
         {
-            ["TransactionColumns"] = string.Join(',', _visibleColumns.Where(x => x > 0)),
-            ["TransactionPageSize"] = _query.PageSize.ToString(CultureInfo.InvariantCulture)
-        };
-        if (!_entry.TypeFixed)
-            values["TransactionType"] = _entry.TransactionType?.ToString(CultureInfo.InvariantCulture) ?? "";
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TransactionColumns"] = string.Join(',', _visibleColumns.Where(x => x > 0)),
+                ["TransactionPageSize"] = _query.PageSize.ToString(CultureInfo.InvariantCulture)
+            };
+            if (!_entry.TypeFixed)
+                result["TransactionType"] = _entry.TransactionType?.ToString(CultureInfo.InvariantCulture) ?? "";
+            return result;
+        }
+        var values = Desired();
         var principal = (await Auth.GetAuthenticationStateAsync()).User.Identity?.Name;
-        foreach (var pair in values)
+        foreach (var key in values.Keys.ToArray())
         {
+            var pair = new KeyValuePair<string, string>(key, values[key]);
+            if (_preferencesLoaded == true && !_loadedPreferenceKeys.Contains(pair.Key))
+            {
+                await RefreshPreferenceKeysAsync(cancellationToken);
+                if (_loadedPreferenceKeys.Contains(pair.Key))
+                {
+                    var desired = pair.Value;
+                    values = Desired();
+                    values[pair.Key] = desired;
+                }
+            }
+            if (_preferencesLoaded == true && !_loadedPreferenceKeys.Contains(pair.Key)) continue;
             if (_savedPreferences.GetValueOrDefault(pair.Key) == pair.Value) continue;
             await TransactionPreferenceStore.SaveAsync(Users, _entry.Clid, pair.Key, pair.Value, principal, cancellationToken);
             _savedPreferences = new Dictionary<string, string>(_savedPreferences, StringComparer.OrdinalIgnoreCase)

@@ -56,6 +56,8 @@ public partial class Search
     };
     private readonly ClayDataQuery _query = new();
     private ClayGrid<IClayGridRow>? _grid;
+    private ElementReference _columnDropRoot;
+    private DotNetObjectReference<Search>? _columnDropReference;
     private ClayDataQuery _initialQuery = new();
     private TransactionSearchEntry _entry = new();
     private IReadOnlyList<TransactionSearchRow> _rows = [];
@@ -104,6 +106,12 @@ public partial class Search
         _query.CompositeFilter = (ClayFilterGroupNode?)_initialQuery.CompositeFilter?.Clone();
         _query.SortColumns = [new("Id", true)];
         _query.PageSize = 20;
+        if (_entry.FixedFilter.TryGetValue("text", out var text))
+        {
+            _query.SearchText = text;
+            _initialQuery.SearchText = text;
+            _gridOptions.InitialSearchText = text;
+        }
     }
 
     /// <inheritdoc />
@@ -142,7 +150,11 @@ public partial class Search
         if (_life.IsCancellationRequested) return;
         await InvokeAsync(StateHasChanged);
         if (_loaded)
+        {
+            _columnDropReference ??= DotNetObjectReference.Create(this);
+            await JS.InvokeVoidAsync("transactionsEditor.watchColumnDrops", _columnDropRoot, _columnDropReference);
             await JS.InvokeAsync<bool>("clayGridInline.focusFirst", _life.Token, new object[] { ".clay-grid-search input" });
+        }
     }
 
     [Inject(Key = "DS_user")] private DbManager Users { get; set; } = null!;
@@ -161,10 +173,19 @@ public partial class Search
 
     private Task Find() => SearchAsync();
 
+    /// <summary>Сохраняет порядок колонок после штатного перетаскивания без нового запроса данных.</summary>
+    [JSInvokable]
+    public async Task SaveColumnOrderAfterDrop()
+    {
+        CaptureColumnOrder();
+        await SavePreferencesAsync(default);
+    }
+
     /// <summary>Единый вход загрузки страницы из команды и событий грида.</summary>
     public async Task OnQueryChangedAsync(ClayDataQuery query)
     {
         if (!_loaded) return;
+        CaptureColumnOrder();
         if (TypeSignature(query.CompositeFilter) != TypeSignature(_query.CompositeFilter))
             CaptureTypePreference(query.CompositeFilter);
         SynchronizePeriods(query);
@@ -218,6 +239,7 @@ public partial class Search
             {
                 var grouped = await ReadGroupedAsync(snapshot, filter, sort, current, ct);
                 if (revision != _revision || ct.IsCancellationRequested) return;
+                _query.PageNumber = _page = snapshot.PageNumber;
                 _rows = [];
                 _gridRows = grouped.Rows;
                 _groupTree = grouped.Tree;
@@ -230,14 +252,19 @@ public partial class Search
             {
                 var result = await TransactionSearchDirectory.ReadPageAsync(Documents, current, filter,
                     snapshot.SearchText, sort, snapshot.PageNumber, snapshot.PageSize, ct);
-                if (result.Rows.Count == 0 && result.Total > 0 && snapshot.PageNumber > 1)
+                if (result.Rows.Count == 0 && snapshot.PageNumber > 1)
                 {
-                    snapshot.PageNumber = Math.Max(1, (result.Total + snapshot.PageSize - 1) / snapshot.PageSize);
-                    _query.PageNumber = _page = snapshot.PageNumber;
-                    result = await TransactionSearchDirectory.ReadPageAsync(Documents, current, filter,
-                        snapshot.SearchText, sort, snapshot.PageNumber, snapshot.PageSize, ct);
+                    var lastPage = Math.Max(1, (result.Total + snapshot.PageSize - 1) / snapshot.PageSize);
+                    if (lastPage != snapshot.PageNumber)
+                    {
+                        snapshot.PageNumber = lastPage;
+                        if (result.Total > 0)
+                            result = await TransactionSearchDirectory.ReadPageAsync(Documents, current, filter,
+                                snapshot.SearchText, sort, snapshot.PageNumber, snapshot.PageSize, ct);
+                    }
                 }
                 if (revision != _revision || ct.IsCancellationRequested) return;
+                _query.PageNumber = _page = snapshot.PageNumber;
                 _rows = result.Rows;
                 _groupTree = [];
                 _gridRows = result.Rows.Select(x => (IClayGridRow)new DetailRow<TransactionSearchRow> { Item = x }).ToArray();
@@ -290,6 +317,12 @@ public partial class Search
             catch (Exception ex) when (ex is JSDisconnectedException or InvalidOperationException) { }
         }
         _refreshReference?.Dispose();
+        if (_columnDropReference is not null)
+        {
+            try { await JS.InvokeVoidAsync("transactionsEditor.unwatchColumnDrops", _columnDropRoot); }
+            catch (Exception ex) when (ex is JSDisconnectedException or InvalidOperationException) { }
+        }
+        _columnDropReference?.Dispose();
         await _life.CancelAsync();
         if (_read is not null) await _read.CancelAsync();
         _read?.Dispose();
@@ -362,7 +395,20 @@ public partial class Search
         }
         else if (leaf.Operator == ColumnFilterOperator.LessThan) to = ((DateTime)leaf.Value).Date.AddDays(-1);
         else if (leaf.Operator == ColumnFilterOperator.LessThanOrEqual) to = ((DateTime)leaf.Value).Date;
-        target = new(from.HasValue && to == from ? ClayPeriodKind.Day : ClayPeriodKind.Custom, from, to);
+        target = new(PeriodKind(from, to), from, to);
+    }
+
+    private static ClayPeriodKind PeriodKind(DateTime? from, DateTime? to)
+    {
+        if (from is not { } start || to is not { } end) return ClayPeriodKind.Custom;
+        if (start == end) return ClayPeriodKind.Day;
+        if (start.DayOfWeek == DayOfWeek.Monday && end == start.AddDays(6)) return ClayPeriodKind.Week;
+        if (start.Day == 1 && end == start.AddMonths(1).AddDays(-1)) return ClayPeriodKind.Month;
+        var quarter = new DateTime(start.Year, (start.Month - 1) / 3 * 3 + 1, 1);
+        if (start == quarter && end == quarter.AddMonths(3).AddDays(-1)) return ClayPeriodKind.Quarter;
+        if (start.Month == 1 && start.Day == 1 && end.Year == start.Year && end.Month == 12 && end.Day == 31)
+            return ClayPeriodKind.Year;
+        return ClayPeriodKind.Custom;
     }
 
     private static ColumnFilter? FindColumn(ClayFilterGroupNode root, string field) =>

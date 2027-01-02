@@ -83,9 +83,11 @@ public partial class FinOp
     private int _conversionVersion;
     private CancellationTokenSource? _conversion;
     private (int Id, long Edit)? _duplicateConsent;
+    private readonly Dictionary<int, long> _duplicateConsentEdits = new();
     private readonly Dictionary<int, string> _duplicateRowTokens = new();
     private IReadOnlyList<FinancialTransaction> _operations = [];
     private bool _operationsStale;
+    private bool _deferredCalculation;
     private bool _documentCalculation;
     private IReadOnlyList<FinancialTransaction> _correctionOriginals = [];
     private IReadOnlyDictionary<int, DateTime> _sourceStamps = new Dictionary<int, DateTime>();
@@ -227,10 +229,17 @@ public partial class FinOp
             ["StoreBefore"] = row.StoreBeforeId, ["StoreAfter"] = row.StoreAfterId,
             ["ProjectBefore"] = row.ProjectBeforeId, ["ProjectAfter"] = row.ProjectAfterId
         };
+        if (_access?.CanUseProjects != true)
+        {
+            ids.Remove("ProjectBefore");
+            ids.Remove("ProjectAfter");
+        }
         foreach (var pair in ids)
             result[pair.Key] = Text(pair.Key).Length > 0 ? Text(pair.Key) :
                 pair.Value is int id ? "#" + id.ToString(CultureInfo.InvariantCulture) : "";
-        foreach (var pair in _selectedText.Where(x => !ids.ContainsKey(x.Key))) result[pair.Key] = pair.Value;
+        foreach (var pair in _selectedText.Where(x => !ids.ContainsKey(x.Key) &&
+            (_access?.CanUseProjects == true || x.Key is not ("ProjectBefore" or "ProjectAfter"))))
+            result[pair.Key] = pair.Value;
         return result;
     }
 

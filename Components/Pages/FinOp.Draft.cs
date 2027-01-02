@@ -17,6 +17,7 @@ public partial class FinOp
     private readonly ClayToolbarButtonOptions _retryCleanup = new()
         { Text = "Повторить очистку", Icon = Icons.Material.Filled.Refresh };
     private ClayDraftRegistration? _draft;
+    private long? _draftCleanupRevision;
     private Task _draftWrite = Task.CompletedTask;
     private bool _draftStarted, _draftConflict, _draftRestorePending, _draftCleanupPending;
 
@@ -28,6 +29,7 @@ public partial class FinOp
         public Dictionary<string, string> SelectedText { get; set; } = new(StringComparer.Ordinal);
         public FinancialTransaction[] Operations { get; set; } = [];
         public bool OperationsStale { get; set; }
+        public bool DeferredCalculation { get; set; }
         public bool DocumentCalculation { get; set; }
         public FinancialTransaction[] CorrectionOriginals { get; set; } = [];
         public Dictionary<int, DateTime> SourceStamps { get; set; } = [];
@@ -43,6 +45,7 @@ public partial class FinOp
             SelectedText = clearSelection ? new(StringComparer.Ordinal) : new(_selectedText, StringComparer.Ordinal),
             Operations = _operations.ToArray(),
             OperationsStale = _operationsStale,
+            DeferredCalculation = _deferredCalculation,
             DocumentCalculation = _documentCalculation,
             CorrectionOriginals = _correctionOriginals.ToArray(),
             SourceStamps = new(_sourceStamps),
@@ -84,11 +87,13 @@ public partial class FinOp
                     foreach (var pair in snapshot.SelectedText) _selectedText[pair.Key] = pair.Value;
                     _operations = snapshot.Operations;
                     _operationsStale = snapshot.OperationsStale;
+                    _deferredCalculation = snapshot.DeferredCalculation;
                     _documentCalculation = snapshot.DocumentCalculation;
                     _correctionOriginals = snapshot.CorrectionOriginals;
                     _sourceStamps = snapshot.SourceStamps;
                     _primaryIndex = snapshot.PrimaryIndex;
                     _duplicateConsent = null;
+                    _duplicateConsentEdits.Clear();
                     _duplicateRowTokens.Clear();
                     var primaryMismatch = _operations.Count > 0 &&
                         (_primaryIndex < 0 || _primaryIndex >= _operations.Count ||
@@ -99,6 +104,7 @@ public partial class FinOp
                         _model.AnnexDocumentId != snapshot.Original.AnnexDocumentId;
                     if (primaryMismatch || linksChanged && _operations.Count == 0)
                     {
+                        _deferredCalculation = true;
                         _operationsStale = true;
                         _error = "Черновик содержит неподтверждённый документный расчёт. Запись заблокирована; повторно выберите источник или выполните сброс.";
                     }
@@ -223,14 +229,30 @@ public partial class FinOp
         return await ReplaceDraft(_original, _model);
     }
 
+    private async Task<bool> RebindSavedDraft()
+    {
+        if (_draft is null) return true;
+        await CloseDraft();
+        if (_draftCleanupPending) return false;
+        _draftStarted = false;
+        await InitializeDraft();
+        return !_draftRestorePending && !_draftConflict;
+    }
+
     private async Task CloseDraft()
     {
         if (_draft is null) return;
         try
         {
-            var state = await DraftState();
-            if (state is null) return;
-            if (!await _draft.CloseRamIfRevisionAsync(state.Revision, _life.Token))
+            var revision = _draftCleanupRevision;
+            if (revision is null)
+            {
+                var state = await DraftState();
+                if (state is null) return;
+                revision = state.Revision;
+            }
+            _draftCleanupRevision = revision;
+            if (!await _draft.CloseRamIfRevisionAsync(revision.Value, _life.Token))
             {
                 _draftCleanupPending = true;
                 _error = "Появился более поздний ввод. Форма остаётся открытой; повторное сохранение не выполнялось.";
@@ -238,6 +260,7 @@ public partial class FinOp
             }
             await _draft.DisposeAsync();
             _draft = null;
+            _draftCleanupRevision = null;
             _draftCleanupPending = false;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)

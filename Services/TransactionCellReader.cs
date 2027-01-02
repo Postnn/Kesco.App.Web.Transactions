@@ -29,7 +29,7 @@ public sealed class TransactionCellReader : IClayGridCellReader
             4 => item.ProjectBeforeName,
             5 => item.ProjectAfterName,
             6 => _print && item.Amount.HasValue ? $"{item.Amount:N2}{item.Unit}" : item.Amount,
-            100 => item.Unit,
+            100 => item.CurrencyId.HasValue ? $"{item.CurrencyId}:{item.Unit}" : item.Unit,
             7 => string.Join(" | ", new[] { item.BasisDocumentText, item.ProofDocumentText,
                 item.ContractDocumentText, item.AnnexDocumentText }.Where(x => !string.IsNullOrWhiteSpace(x))),
             8 => item.AmountRub,

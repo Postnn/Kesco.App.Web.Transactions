@@ -59,9 +59,12 @@ public partial class Search
     private static IReadOnlyList<ClayColumnMeta> ExportColumns(IReadOnlyList<ClayColumnMeta> columns,
         IReadOnlyList<IClayGridRow> rows, bool forPrint = false)
     {
-        var units = rows.OfType<DetailRow<TransactionSearchRow>>().Select(x => x.Item.Unit)
-            .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).ToArray();
-        var unit = units.Length == 1 ? units[0] : null;
+        var details = rows.OfType<DetailRow<TransactionSearchRow>>().ToArray();
+        var currencyIds = details.Select(x => x.Item.CurrencyId).Distinct().ToArray();
+        var units = details.Select(x => x.Item.Unit).Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.Ordinal).ToArray();
+        var unit = currencyIds.Length == 1 && currencyIds[0].HasValue && units.Length == 1 &&
+            details.All(x => !string.IsNullOrWhiteSpace(x.Item.Unit)) ? units[0] : null;
         var result = columns.Select(column => column.ColumnId != 6 || unit is null ? column : new ClayColumnMeta
         {
             ColumnId = column.ColumnId, SqlName = column.SqlName, DisplayName = $"{column.DisplayName} ({unit})",
@@ -69,7 +72,8 @@ public partial class Search
             AllowValueFilter = column.AllowValueFilter, BoolTrueLabel = column.BoolTrueLabel,
             BoolFalseLabel = column.BoolFalseLabel, Type = column.Type
         }).ToList();
-        if (!forPrint && units.Length > 1 && result.FindIndex(x => x.ColumnId == 6) is var amountIndex && amountIndex >= 0)
+        if (currencyIds.Length > 1 && (!forPrint || units.Length == 1) &&
+            result.FindIndex(x => x.ColumnId == 6) is var amountIndex && amountIndex >= 0)
             result.Insert(amountIndex + 1, new ClayColumnMeta
             {
                 ColumnId = 100, SqlName = "CurrencyUnit", DisplayName = "Валюта",
@@ -88,7 +92,13 @@ public partial class Search
         var root = DomainFilter(_query.CompositeFilter);
         await TransactionProjectGuard.ValidateAsync(Documents, People, Users, current, root, _life.Token);
         CurrentUser = current;
-        if (mode == ExcelExportMode.CurrentPage) return _gridRows;
+        var fields = CurrentGroupFields(_query);
+        if (!access.CanUseProjects && fields.Any(x => x is TransactionFilterField.ProjectBeforeId or
+            TransactionFilterField.ProjectAfterId or TransactionFilterField.ProjectBeforeName or
+            TransactionFilterField.ProjectAfterName))
+            throw new UnauthorizedAccessException("Группировка по бизнес-проектам недоступна.");
+        if (mode == ExcelExportMode.CurrentPage)
+            return MaskProjects(access, _gridRows, fields);
         if (mode == ExcelExportMode.Selected)
         {
             var selection = new TransactionFilterNode.Leaf(new(TransactionFilterField.Id,
@@ -101,16 +111,16 @@ public partial class Search
                 : new TransactionFilterNode.Group(TransactionFilterLogic.And, [root, selection]);
         }
         var sort = TransactionGridQuery.ToSort(_query.SortColumns);
-        var fields = CurrentGroupFields(_query);
         var rows = await TransactionSearchDirectory.ReadAllAsync(Documents, current, root,
             _query.SearchText, sort, fields);
         if (fields.Count == 0)
             return rows.Select(x => new DetailRow<TransactionSearchRow> { Item = x }).ToArray();
-        return WithGroupHeaders(rows, fields);
+        TransactionSearchDirectory.MaskProjects(access, rows);
+        return WithGroupHeaders(rows, fields, !access.CanUseProjects);
     }
 
     private IReadOnlyList<IClayGridRow> WithGroupHeaders(IReadOnlyList<TransactionSearchRow> rows,
-        IReadOnlyList<TransactionFilterField> fields)
+        IReadOnlyList<TransactionFilterField> fields, bool maskProjects)
     {
         var counts = new Dictionary<string, int>();
         var displays = new Dictionary<string, string>();
@@ -123,7 +133,11 @@ public partial class Search
             var headers = ClayGroupingEngine.BuildInterleavedHeaders(current, previous, counts);
             foreach (var header in headers)
             {
-                if (displays.TryGetValue(header.FullKey, out var display)) header.DisplayValue = display;
+                var projectGroup = header.Depth < fields.Count && fields[header.Depth] is
+                    TransactionFilterField.ProjectBeforeId or TransactionFilterField.ProjectAfterId or
+                    TransactionFilterField.ProjectBeforeName or TransactionFilterField.ProjectAfterName;
+                if (maskProjects && projectGroup) header.DisplayValue = "";
+                else if (displays.TryGetValue(header.FullKey, out var display)) header.DisplayValue = display;
                 result.Add(header);
             }
             result.Add(new DetailRow<TransactionSearchRow>
@@ -131,6 +145,39 @@ public partial class Search
                 Item = row, GroupKey = string.Join('\u001F', current), Depth = fields.Count - 1
             });
             previous = current;
+        }
+        return result;
+    }
+
+    private static IReadOnlyList<IClayGridRow> MaskProjects(TransactionAccess access, IEnumerable<IClayGridRow> rows,
+        IReadOnlyList<TransactionFilterField> fields)
+    {
+        if (access.CanUseProjects) return rows.ToArray();
+        var result = new List<IClayGridRow>();
+        foreach (var row in rows)
+        {
+            if (row is GroupHeaderRow header)
+            {
+                result.Add(new GroupHeaderRow
+                {
+                    FullKey = header.FullKey, ItemCount = header.ItemCount, Depth = header.Depth,
+                    IsExpanded = header.IsExpanded, GroupKeys = [.. header.GroupKeys],
+                    SelectedItemCount = header.SelectedItemCount,
+                    DisplayValue = header.Depth < fields.Count && fields[header.Depth] is
+                        TransactionFilterField.ProjectBeforeId or TransactionFilterField.ProjectAfterId or
+                        TransactionFilterField.ProjectBeforeName or TransactionFilterField.ProjectAfterName
+                        ? "" : header.DisplayValue
+                });
+            }
+            else if (row is DetailRow<TransactionSearchRow> detail)
+            {
+                var item = detail.Item.Clone();
+                TransactionSearchDirectory.MaskProjects(access, [item]);
+                result.Add(new DetailRow<TransactionSearchRow>
+                {
+                    Item = item, GroupKey = detail.GroupKey, Depth = detail.Depth
+                });
+            }
         }
         return result;
     }

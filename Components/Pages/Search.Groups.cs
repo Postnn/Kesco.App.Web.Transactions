@@ -48,6 +48,9 @@ public partial class Search
         var effective = tree.Sum(x => ClayGroupingEngine.ComputeEffectiveRows(x, expanded));
         if (effective > 10000)
             throw new FormatException("Количество строк после группировки больше 10000. Уточните запрос.");
+        if (snapshot.PageNumber > 1)
+            snapshot.PageNumber = Math.Min(snapshot.PageNumber, Math.Max(1,
+                (effective + snapshot.PageSize - 1) / snapshot.PageSize));
         var layout = new List<GridLayoutItem>();
         var current = 1;
         ClayGroupingEngine.WalkTree(tree, expanded, (snapshot.PageNumber - 1) * snapshot.PageSize + 1,
